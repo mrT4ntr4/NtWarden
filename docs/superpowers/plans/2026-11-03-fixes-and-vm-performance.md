@@ -44,7 +44,7 @@
 
 **Files:** `WinSys/ProcessVMTracker.*`, `ProcessInfo.*`, `ProcessManager.*`, necessary closely related thread types; `tests/collectors/`.
 
-**Interfaces:** Keep existing public collector API. Failed queries preserve prior snapshots and timing but produce empty new/terminated deltas. All process scalars/SID pointers initialized.
+**Interfaces:** Preserve existing public collector methods; add `bool ProcessManager::LastEnumerationSucceeded() const noexcept`. Failed queries preserve prior snapshots and timing but produce empty new/terminated deltas and false outcome. All process scalars/SID bytes initialized.
 
 - [ ] Write/run failing region-fixture checks: unchanged, remove/re-add, same-address changed size/type, and 10,000 unchanged regions with zero deletions.
 - [ ] Add query-failure/retry and repeated-thread-snapshot fixtures exercising real collector logic; verify standard and extended thread layouts.
@@ -77,7 +77,7 @@
 
 ## Task 5: Desktop target isolation and ownership
 
-**Files:** `NtWarden/ProcessesView.*`, `MemoryView.*`, `ProcessObjectsView.*`, all other view routing/async consumers as required, `Globals.*`, `SymbolView.*`, `SymbolHelper.*`, `LolDriversDb.*`; `tests/desktop/`.
+**Files:** `NtWarden/ProcessesView.*`, `ProcessProperties.*`, `ProcessInfoEx.*` for color/identity/ownership only, `MemoryView.*`, `ProcessObjectsView.*`, all other view routing/async consumers as required, `Globals.*`, `SymbolView.*`, `SymbolHelper.*`, `LolDriversDb.*`; `tests/desktop/`.
 
 **Interfaces:** Consume Task 3 target/generation/snapshot APIs and Task 4 polling. Add `void ResetForTargetChange()` per view only where persistent target data exists; avoid an unnecessary universal view framework. Keep `TabManager`/`PerformanceView` integration requirements in report for Task 6.
 
@@ -95,7 +95,8 @@
 **Interfaces:** Consume Task 5 resets and existing view methods. Settings owns user-selectable VM mode. UI-thread ownership of displayed snapshots/logs remains canonical.
 
 - [ ] Write/run focused tests for bounded task queue/log retention, independent sample cadence, idle/message wake behavior, and failed refresh preserving cached data.
-- [ ] Use normal priority; cache driver/service state and throttle before queries. Lazy-initialize expensive tabs and make their refreshes asynchronous with one outstanding job each.
+- [ ] Use normal priority; share one cached driver/service snapshot across menu/header/log pump and throttle before queries. Lazy-initialize expensive tabs and make refreshes asynchronous with one outstanding job each. Local process worker exclusively owns its ProcessManager, captures explicit success, and publishes copied records; UI never reads its mutable maps or records. Rebind stable-key ProcessInfoEx ownership and selected process identity on UI-thread publication.
+- [ ] Cache module company/version information and process-detail command line/token/protection fields; do not reopen processes or read file version resources on each rendered frame. Collect detail-tab data only when visible or explicitly requested.
 - [ ] Implement VM mode (30 FPS interaction, 5 FPS idle), optional ornamentation/extra viewports, message-aware waits, hidden-window suppression, and visible-overlay handling.
 - [ ] Bound/deduplicate metadata/icon jobs and caches; make failed metadata results terminal until explicit refresh.
 - [ ] Queue worker log entries safely, cap displayed history at 10,000, clip rows, retain access to full messages, batch/rotate file writes, and fix BeginChild pairing.
