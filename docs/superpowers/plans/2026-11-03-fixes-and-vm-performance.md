@@ -32,7 +32,7 @@
 
 **Files:** `KWinSys/*.c/.h` as required; both `NtWarden/DriverHelper.*` and `WinSysServer/DriverHelper.*`; `tests/driver/` and `tests/install/`.
 
-**Interfaces:** Preserve public IOCTL layouts. Produce `static std::vector<KERNEL_MODULE_ENTRY> DriverHelper::GetModuleSnapshot()` in both helpers; keep legacy methods compatible. Snapshot helper serializes its complete transaction. Driver snapshot storage belongs to the open device handle so GUI/server processes cannot replace one another's data.
+**Interfaces:** Preserve public IOCTL layouts. Produce `static std::vector<KERNEL_MODULE_ENTRY> DriverHelper::GetModuleSnapshot(bool* succeeded = nullptr)` in both helpers; keep legacy methods compatible. Snapshot helper serializes its complete transaction and reports true only after complete success, including valid empty snapshots. Driver snapshot storage belongs to the open device handle so GUI/server processes cannot replace one another's data.
 
 - [ ] Add/run failing focused behavioral checks for aggregate callback capacity (199/200/201), shared-buffer cursor/query preservation, signed SSDT offsets, poisoned optional output fields, and failed-copy destination preservation. Prefer including real C handlers with narrowly scoped kernel API shims where practical.
 - [ ] Fix aggregate bounds, copied buffered requests, output lengths/initialization, snapshot locking/publication/unload cleanup, signed offsets, and legacy module response format. Avoid repeated module enumeration per callback.
@@ -61,7 +61,7 @@
 - [ ] Implement stable session/socket lifetime, total 5-second default deadlines, synchronized health/target state, and cancellation outside a blocked request lock.
 - [ ] Validate framing and bounded fields; retain remote intent after failure; reject captured-generation side effects when stale.
 - [ ] Keep serial server but bound idle/header/body/send waits. Fix bounded registry-value handling and object-directory continuation. Preserve existing auth-free capabilities.
-- [ ] Preserve wire paging: server create materializes Task 1 GetModuleSnapshot into session-owned storage and returns count; page slices it with checked ranges; release/disconnect clears it. Remote complete helper locks the full transaction. Run checks/build server; self-review, commit, report.
+- [ ] Preserve wire paging: server create materializes Task 1 GetModuleSnapshot into session-owned storage and returns count only if its explicit success result is true; otherwise return error. Page slices it with checked ranges; release/disconnect clears it. Remote complete helper locks the full transaction. Run checks/build server; self-review, commit, report.
 
 ## Task 4: Trustworthy process analysis and task retirement
 
