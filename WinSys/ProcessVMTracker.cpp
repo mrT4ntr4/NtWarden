@@ -5,7 +5,9 @@
 using namespace WinSys;
 
 bool MemoryRegionItem::operator==(const MemoryRegionItem& other) const {
-	return BaseAddress == other.BaseAddress && Protect == other.Protect && State == other.State;
+	return BaseAddress == other.BaseAddress && AllocationBase == other.AllocationBase
+		&& AllocationProtect == other.AllocationProtect && RegionSize == other.RegionSize
+		&& Protect == other.Protect && State == other.State && Type == other.Type;
 }
 
 struct ProcessVMTracker::Impl {
@@ -38,6 +40,7 @@ struct ProcessVMTracker::Impl {
 
 private:
 	HANDLE _hProcess;
+	bool _hasSnapshot{ false };
 	std::vector<std::shared_ptr<MemoryRegionItem>> _items, _newItems, _deletedItems;
 	std::unordered_map<MemoryRegionItem, std::shared_ptr<MemoryRegionItem>> _set;
 };
@@ -83,31 +86,23 @@ size_t ProcessVMTracker::Impl::EnumRegions() {
 	_deletedItems.reserve(16);
 
 	BYTE* address = nullptr;
-	auto oldItems = _set;
+	auto oldItems = std::move(_set);
+	_set.clear();
+	_set.reserve(count);
 	for (;;) {
 		auto mi = std::make_shared<MemoryRegionItem>();
 		if (0 == ::VirtualQueryEx(_hProcess, address, mi.get(), sizeof(MEMORY_BASIC_INFORMATION)))
 			break;
 
-		if (count == 0) {
-			_set.insert({ *mi, mi });
-		}
-		else {
-			if (_set.find(*mi) == _set.end()) {
-				// new item
-				_newItems.push_back(mi);
-				_set.insert({ *mi, mi });
-			}
-			else {
-				oldItems.erase(*mi);
-			}
-
-			for (auto& [key, mi] : oldItems)
-				_deletedItems.push_back(mi);
-		}
+		if (oldItems.erase(*mi) == 0 && _hasSnapshot)
+			_newItems.push_back(mi);
+		_set.insert({ *mi, mi });
 		_items.push_back(mi);
 		address += mi->RegionSize;
 	}
+	for (auto& [key, mi] : oldItems)
+		_deletedItems.push_back(mi);
+	_hasSnapshot = true;
 
 	return _items.size();
 }
