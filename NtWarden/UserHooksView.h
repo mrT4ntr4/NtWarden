@@ -16,6 +16,7 @@ public:
 	void RefreshNow();
 	void SetTargetPid(DWORD pid);
 	bool HasPendingAsync() const;
+	void PollAsyncResults();
 
 	enum class HookType {
 		IAT,
@@ -61,6 +62,7 @@ private:
 		std::vector<std::shared_ptr<HookEntry>> hooks;
 		int suspiciousCount{ 0 };
 		std::string status;
+		bool complete{ false };
 	};
 
 	// Signature cache: module base name (lowercase) -> is Microsoft-signed
@@ -81,8 +83,12 @@ private:
 	std::shared_ptr<HookEntry> _disasmHook;
 	const ImGuiTableColumnSortSpecs* _specs = nullptr;
 	DWORD _targetPid{ 0 };
+	unsigned long long _generation{ 0 };
+    bool _refreshRequested{ false };
 	bool _scanning{ false };
 	bool _scanned{ false };
+	bool _complete{ false };
+	unsigned long long _scanGeneration{ 0 };
 	bool _showDisasmPopup{ false };
 	int _suspiciousCount{ 0 };
 	std::string _scanStatus;
