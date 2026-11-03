@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "ProcessProperties.h"
 #include "Processes.h"
+#include "ProcessIdentity.h"
 #include "LoggerView.h"
 #include "NativeSystem.h"
 #include <TlHelp32.h>
@@ -59,16 +60,23 @@ namespace {
 
 ProcessProperties::ProcessProperties(std::string name, std::shared_ptr<WinSys::ProcessInfo> pi) 
 	: WindowProperties(std::move(name)), _pi(std::move(pi)) {
-	_vmTracker = std::make_unique<WinSys::ProcessVMTracker>(_pi->Id);
+	if (!_target.Remote && _target.IsCurrent())
+		_vmTracker = std::make_unique<WinSys::ProcessVMTracker>(_pi->Id);
 }
 
 WinSys::ProcessInfo* ProcessProperties::GetProcess() const {
 	return _pi.get();
 }
 
+void ProcessProperties::ResetForTargetChange() {
+	_valid = false; WindowOpen = false; _vmTracker.reset(); _modules.clear(); _handles.clear();
+}
+
 void ProcessProperties::SetProcess(std::shared_ptr<WinSys::ProcessInfo> pi) {
+	if (pi->Key != _pi->Key) return;
 	_pi = std::move(pi);
-	_vmTracker = std::make_unique<WinSys::ProcessVMTracker>(_pi->Id);
+	if (!_target.Remote && _target.IsCurrent())
+		_vmTracker = std::make_unique<WinSys::ProcessVMTracker>(_pi->Id);
 	_lastRegionRefreshTick = 0;
 	_lastModuleRefreshTick = 0;
 }
@@ -98,6 +106,7 @@ const std::vector<std::shared_ptr<WinSys::MemoryRegionItem>>& ProcessProperties:
 }
 
 void ProcessProperties::RefreshModules() {
+	if (!_valid || _target.Remote || !_target.IsCurrent()) return;
 	auto now = ::GetTickCount64();
 	if (_lastModuleRefreshTick != 0 && now - _lastModuleRefreshTick < 1500)
 		return;
@@ -328,7 +337,7 @@ void ProcessProperties::ClassifyHandleSecurity(HandleEntry& he) {
 	}
 }
 
-std::vector<ProcessProperties::HandleEntry> ProcessProperties::EnumHandlesAsync(uint32_t pid) {
+std::vector<ProcessProperties::HandleEntry> ProcessProperties::EnumHandlesAsync(uint32_t pid, int64_t createTime) {
 	std::vector<HandleEntry> results;
 
 	static auto ntQueryObj = (NtQueryObject_t)::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtQueryObject");
@@ -352,9 +361,10 @@ std::vector<ProcessProperties::HandleEntry> ProcessProperties::EnumHandlesAsync(
 
 	auto info = reinterpret_cast<PSYSTEM_HANDLE_INFORMATION_EX>(buffer.data());
 
-	HANDLE hProcess = ::OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
+	HANDLE hProcess = ::OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
 	if (!hProcess)
 		return results;
+	if (!MatchesProcessIdentity(hProcess, createTime)) { ::CloseHandle(hProcess); return results; }
 
 	std::unordered_map<USHORT, std::string> typeCache;
 
@@ -430,7 +440,8 @@ std::vector<ProcessProperties::HandleEntry> ProcessProperties::EnumHandlesAsync(
 void ProcessProperties::RefreshHandles() {
 	if (_handleRefreshPending && _handleFuture.valid() &&
 		_handleFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_handles = _handleFuture.get();
+		auto handles = _handleFuture.get();
+		if (_valid && _target.IsCurrent()) _handles = std::move(handles);
 		_handleRefreshPending = false;
 		_lastHandleRefreshTick = ::GetTickCount64();
 	}
@@ -438,14 +449,14 @@ void ProcessProperties::RefreshHandles() {
 
 void ProcessProperties::ForceRefreshHandles() {
 	RefreshHandles();
-	if (_handleRefreshPending)
+	if (_handleRefreshPending || !_valid || _target.Remote || !_target.IsCurrent())
 		return;
 
 	_handles.clear();
 	_handleRefreshPending = true;
 	_lastHandleRefreshTick = 0;
 	auto pid = _pi->Id;
-	_handleFuture = std::async(std::launch::async, EnumHandlesAsync, pid);
+	_handleFuture = std::async(std::launch::async, EnumHandlesAsync, pid, _pi->CreateTime);
 }
 
 const std::vector<ProcessProperties::HandleEntry>& ProcessProperties::GetHandles() const {

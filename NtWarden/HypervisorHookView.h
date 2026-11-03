@@ -8,6 +8,7 @@ class HypervisorHookView : public ViewBase {
 public:
 	HypervisorHookView();
 	void BuildWindow();
+	void ResetForTargetChange();
 	void RefreshNow();
 
 	void ScanHypervisorHooks();

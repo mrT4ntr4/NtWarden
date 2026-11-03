@@ -7,6 +7,7 @@ class MemoryView {
 public:
 	void BuildWindow();
 	void RefreshNow();
+	void ResetForTargetChange();
 
 private:
 	bool ReadMemory();

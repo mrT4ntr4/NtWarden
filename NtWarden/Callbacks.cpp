@@ -2,6 +2,7 @@
 #include "ImGuiExt.h"
 #include "DriverHelper.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include "Callbacks.h"
 #include "../KWinSys/KWinSysPublic.h"
 #include "LoggerView.h"
@@ -23,6 +24,7 @@ static bool g_callbacksSymbolsResolved = false;
 static bool g_callbacksResolutionAttempted = false;
 static std::string g_callbacksStatus = "Not resolved";
 static CALLBACK_QUERY g_callbackQuery = {};
+static bool g_integrityScanned = false;
 
 namespace {
 	std::wstring NormalizeKernelImagePath(const std::wstring& path) {
@@ -46,7 +48,7 @@ namespace {
 		::GetCurrentDirectoryW(MAX_PATH, cacheDir);
 		std::wstring symbolCacheDir = std::wstring(cacheDir) + L"\\Symbols";
 
-		if (useRemote && RemoteClient::IsConnected()) {
+		if (useRemote && RemoteClient::IsRemoteMode()) {
 			// Get kernel base info from the remote server
 			KernelBaseInfoNet kbInfo{};
 			if (!RemoteClient::GetKernelBase(kbInfo) || kbInfo.KernelBase == 0) {
@@ -295,7 +297,8 @@ void Callbacks::RenderCallbackTables()
 {
 	if (get_callback_flag)
 	{
-		if (RemoteClient::IsConnected()) {
+		auto target = TargetToken::Capture();
+		if (target.Remote) {
 			if (!g_callbacksResolutionAttempted || !g_callbacksSymbolsResolved) {
 				g_callbacksResolutionAttempted = true;
 				g_callbacksSymbolsResolved = ResolveCallbackQuery(g_callbackQuery, g_callbacksStatus, true);
@@ -303,7 +306,8 @@ void Callbacks::RenderCallbackTables()
 			}
 
 			MODULE_INFO* callbacks_temp = g_callbacksSymbolsResolved ? RemoteClient::GetCallbacks(g_callbackQuery) : nullptr;
-			for (size_t i = 0; i < 200; i++)
+			const bool ok = callbacks_temp && RemoteClient::LastRequestSucceeded();
+			if (ok && target.IsCurrent()) for (size_t i = 0; i < 200; i++)
 				obcallbacks_info[i] = callbacks_temp ? callbacks_temp[i] : MODULE_INFO{};
 		}
 		else if (!DriverHelper::IsDriverLoaded()) {
@@ -446,10 +450,12 @@ bool Callbacks::IsKnownEdrDriver(const std::string& name) {
 }
 
 void Callbacks::ScanIntegrity() {
-	g_integrityEntries.clear();
-
-	if (RemoteClient::IsConnected()) {
+	auto target = TargetToken::Capture();
+	if (target.Remote) {
 		auto callbacks = RemoteClient::GetCallbacks(g_callbackQuery);
+		const bool ok = RemoteClient::LastRequestSucceeded();
+		if (!callbacks || !ok || !target.IsCurrent()) return;
+		g_integrityEntries.clear();
 		for (int i = 0; i < 200 && callbacks[i].addr != 0; i++) {
 			IntegrityEntry entry;
 			entry.DriverName = callbacks[i].name;
@@ -467,6 +473,7 @@ void Callbacks::ScanIntegrity() {
 
 	auto* callbacks = DriverHelper::GetCallbacks(g_callbackQuery);
 	if (!callbacks) return;
+	g_integrityEntries.clear();
 
 	for (int i = 0; i < 200 && callbacks[i].addr != 0; i++) {
 		IntegrityEntry entry;
@@ -491,10 +498,9 @@ void Callbacks::ScanIntegrity() {
 }
 
 void Callbacks::RenderIntegrityTable() {
-	static bool scanned = false;
-	if (!scanned) {
+	if (!g_integrityScanned) {
 		ScanIntegrity();
-		scanned = true;
+		g_integrityScanned = true;
 	}
 
 	int edrCount = 0, suspCount = 0;
@@ -534,3 +540,11 @@ void Callbacks::RenderIntegrityTable() {
 	}
 }
 
+
+void Callbacks::ResetForTargetChange() {
+	for (auto& selection : selections) selection.clear();
+	memset(obcallbacks_info, 0, sizeof(obcallbacks_info));
+	g_integrityEntries.clear(); g_callbacksSymbolsResolved = g_callbacksResolutionAttempted = false;
+	g_integrityScanned = false;
+	g_callbacksStatus = "Not resolved"; g_callbackQuery = {}; get_callback_flag = true;
+}

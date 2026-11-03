@@ -28,7 +28,7 @@ public:
 		Failed,
 	};
 
-	ProcessInfoEx(WinSys::ProcessInfo* pi) : _pi(pi) {}
+	ProcessInfoEx(WinSys::ProcessInfo* pi) : _pi(std::make_shared<WinSys::ProcessInfo>(*pi)) {}
 
 	bool IsNew() const {
 		return _isNew;
@@ -38,7 +38,7 @@ public:
 		return _isTerminated;
 	}
 
-	std::pair<const ImVec4&, const ImVec4&> GetColors(WinSys::ProcessManager& pm) const;
+	std::pair<ImVec4, ImVec4> GetColors(WinSys::ProcessManager& pm) const;
 	ProcessAttributes GetAttributes(WinSys::ProcessManager& pm) const;
 	const std::wstring& UserName() const;
 
@@ -65,7 +65,7 @@ private:
 	mutable std::shared_ptr<IconTaskState> _iconFallbackTask;
 	mutable std::shared_ptr<MetadataTaskState> _metadataTask;
 	DWORD64 _expiryTime;
-	WinSys::ProcessInfo* _pi;
+	std::shared_ptr<const WinSys::ProcessInfo> _pi;
 	mutable std::wstring _executablePath;
 	mutable ProcessAttributes _attributes = ProcessAttributes::NotComputed;
 	mutable std::wstring _username;

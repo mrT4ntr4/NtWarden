@@ -8,6 +8,7 @@ public:
 	NdisView();
 
 	void BuildWindow();
+	void ResetForTargetChange();
 	void RefreshNow();
 
 private:

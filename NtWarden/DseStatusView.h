@@ -7,6 +7,7 @@ class DseStatusView : public ViewBase {
 public:
 	DseStatusView();
 	void BuildWindow();
+	void ResetForTargetChange();
 	void RefreshNow();
 
 	void ScanDseStatus();

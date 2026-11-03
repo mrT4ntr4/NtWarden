@@ -4,16 +4,20 @@
 #include "ImGuiExt.h"
 #include "NativeSystem.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include "LoggerView.h"
 
 KernelTimersView::KernelTimersView() : ViewBase(3000) {
 }
 
 void KernelTimersView::Refresh() {
-	_rows.clear();
+	auto target = TargetToken::Capture();
 
-	if (RemoteClient::IsConnected()) {
+	if (target.Remote) {
 		auto remote = RemoteClient::GetInterruptInfo();
+		const bool ok = RemoteClient::LastRequestSucceeded();
+		if (!ok || !target.IsCurrent()) return;
+		_rows.clear();
 		_rows.reserve(remote.size());
 		for (ULONG i = 0; i < static_cast<ULONG>(remote.size()); i++) {
 			TimerCpuRow row{};
@@ -29,6 +33,8 @@ void KernelTimersView::Refresh() {
 		LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu DPC timer entries (remote)", _rows.size());
 		return;
 	}
+
+	_rows.clear();
 
 	SYSTEM_INFO sysInfo{};
 	::GetSystemInfo(&sysInfo);
@@ -107,3 +113,5 @@ void KernelTimersView::BuildTable() {
 		ImGui::EndTable();
 	}
 }
+
+void KernelTimersView::ResetForTargetChange() { _rows.clear(); }

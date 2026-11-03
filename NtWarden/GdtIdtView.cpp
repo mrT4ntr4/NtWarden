@@ -93,22 +93,24 @@ namespace {
 void GdtIdtView::RefreshGdt() {
 	if (_gdtLoading) return;
 	_gdtLoading = true;
-	_gdtFuture = std::async(std::launch::async, []() {
-		GDT_INFO info{};
-		if (!(RemoteClient::IsConnected() ? RemoteClient::GetGdt(info) : DriverHelper::GetGdt(info)))
-			info.EntryCount = 0;
-		return info;
+	auto target = TargetToken::Capture();
+	_gdtFuture = std::async(std::launch::async, [target]() {
+		TargetResult<GDT_INFO> result{ target };
+		if (!target.IsCurrent()) return result;
+		result.Succeeded = target.Remote ? RemoteClient::GetGdt(result.Value) : DriverHelper::GetGdt(result.Value);
+		return result;
 	});
 }
 
 void GdtIdtView::RefreshIdt() {
 	if (_idtLoading) return;
 	_idtLoading = true;
-	_idtFuture = std::async(std::launch::async, []() {
-		IDT_INFO info{};
-		if (!(RemoteClient::IsConnected() ? RemoteClient::GetIdt(info) : DriverHelper::GetIdt(info)))
-			info.EntryCount = 0;
-		return info;
+	auto target = TargetToken::Capture();
+	_idtFuture = std::async(std::launch::async, [target]() {
+		TargetResult<IDT_INFO> result{ target };
+		if (!target.IsCurrent()) return result;
+		result.Succeeded = target.Remote ? RemoteClient::GetIdt(result.Value) : DriverHelper::GetIdt(result.Value);
+		return result;
 	});
 }
 
@@ -117,24 +119,36 @@ void GdtIdtView::RefreshNow() {
 	RefreshIdt();
 }
 
-void GdtIdtView::BuildWindow() {
+void GdtIdtView::PollAsyncResults() {
 	if (_gdtLoading && _gdtFuture.valid() &&
 		_gdtFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_gdtInfo = _gdtFuture.get();
+		auto result = _gdtFuture.get();
+		_gdtLoading = false;
+		if (result.CanPublish()) {
+		_gdtInfo = std::move(result.Value);
 		_gdtLoaded = _gdtInfo.EntryCount > 0;
 		_gdtLoading = false;
 		if (_gdtLoaded)
 	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %u GDT entries", _gdtInfo.EntryCount);
+		}
 	}
 	if (_idtLoading && _idtFuture.valid() &&
 		_idtFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_idtInfo = _idtFuture.get();
+		auto result = _idtFuture.get();
+		_idtLoading = false;
+		if (result.CanPublish()) {
+		_idtInfo = std::move(result.Value);
 		_idtLoaded = _idtInfo.EntryCount > 0;
 		_idtLoading = false;
 		if (_idtLoaded)
 	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %u IDT entries", _idtInfo.EntryCount);
+		}
 	}
 
+}
+
+void GdtIdtView::BuildWindow() {
+	PollAsyncResults();
 	if (ImGui::BeginTabBar("##DescTabs")) {
 		if (ImGui::BeginTabItem("GDT")) {
 			BuildGdtTab();
@@ -284,3 +298,5 @@ void GdtIdtView::BuildIdtTab() {
 		ImGui::EndTable();
 	}
 }
+
+void GdtIdtView::ResetForTargetChange() { _gdtInfo = {}; _idtInfo = {}; _gdtLoaded = _idtLoaded = false; }

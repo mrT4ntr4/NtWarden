@@ -14,7 +14,7 @@
 #include <mutex>
 #include <unordered_map>
 
-std::pair<const ImVec4&, const ImVec4&> ProcessInfoEx::GetColors(WinSys::ProcessManager& pm) const
+std::pair<ImVec4, ImVec4> ProcessInfoEx::GetColors(WinSys::ProcessManager& pm) const
 {
 	using namespace ImGui;
 	auto& colors = Globals::Get().GetSettings().ProcessColors;

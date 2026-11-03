@@ -1,8 +1,11 @@
 #include "pch.h"
 #include "RegistryView.h"
+#include "RegistryData.h"
+using namespace RegistryData;
 
 #include "LoggerView.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include "imgui_internal.h"
 
 #include <algorithm>
@@ -287,95 +290,6 @@ namespace {
 		return true;
 	}
 
-	std::wstring BytesToHex(const BYTE* data, DWORD size, DWORD maxBytes = 32) {
-		std::wostringstream out;
-		auto count = (std::min)(size, maxBytes);
-		for (DWORD i = 0; i < count; i++) {
-			if (i)
-				out << L' ';
-			out << std::hex << std::uppercase;
-			out.width(2);
-			out.fill(L'0');
-			out << static_cast<unsigned>(data[i]);
-		}
-		if (size > maxBytes)
-			out << L" ...";
-		return out.str();
-	}
-
-	std::wstring MultiSzToText(const wchar_t* text, size_t chars) {
-		std::wstring result;
-		size_t index = 0;
-		while (index < chars && text[index] != L'\0') {
-			auto* current = text + index;
-			size_t len = wcslen(current);
-			if (!result.empty())
-				result += L" | ";
-			result.append(current, len);
-			index += len + 1;
-		}
-		return result;
-	}
-
-	std::wstring RegDataToString(DWORD type, const BYTE* data, DWORD size) {
-		if (data == nullptr || size == 0)
-			return {};
-
-		switch (type) {
-		case REG_SZ:
-		case REG_EXPAND_SZ:
-			return std::wstring(reinterpret_cast<const wchar_t*>(data));
-
-		case REG_MULTI_SZ:
-			return MultiSzToText(reinterpret_cast<const wchar_t*>(data), size / sizeof(wchar_t));
-
-		case REG_DWORD:
-			if (size >= sizeof(DWORD)) {
-				auto value = *reinterpret_cast<const DWORD*>(data);
-				wchar_t buffer[64];
-				swprintf_s(buffer, L"0x%08X (%u)", value, value);
-				return buffer;
-			}
-			break;
-
-		case REG_QWORD:
-			if (size >= sizeof(ULONGLONG)) {
-				auto value = *reinterpret_cast<const ULONGLONG*>(data);
-				wchar_t buffer[64];
-				swprintf_s(buffer, L"0x%016llX (%llu)", value, value);
-				return buffer;
-			}
-			break;
-		}
-
-		return BytesToHex(data, size);
-	}
-
-	std::wstring RegDataToEditString(DWORD type, const BYTE* data, DWORD size) {
-		if (data == nullptr || size == 0)
-			return {};
-
-		switch (type) {
-		case REG_SZ:
-		case REG_EXPAND_SZ:
-			return std::wstring(reinterpret_cast<const wchar_t*>(data));
-
-		case REG_DWORD:
-			if (size >= sizeof(DWORD))
-				return std::to_wstring(*reinterpret_cast<const DWORD*>(data));
-			break;
-
-		case REG_QWORD:
-			if (size >= sizeof(ULONGLONG))
-				return std::to_wstring(*reinterpret_cast<const ULONGLONG*>(data));
-			break;
-
-		case REG_BINARY:
-			return BytesToHex(data, size, size);
-		}
-
-		return {};
-	}
 
 	bool StartsWithInsensitive(std::wstring_view value, std::wstring_view prefix) {
 		if (value.size() < prefix.size())
@@ -388,49 +302,22 @@ RegistryView::RegistryView() : ViewBase(0) {
 }
 
 void RegistryView::Refresh() {
-	if (RemoteClient::IsConnected()) {
-		_roots = CreateHiveRoots();
-		if (!_roots.empty()) {
-			if (_selectedNode == nullptr)
-				SelectNode(_roots.front().get());
-			else {
-				for (auto& root : _roots) {
-					if (root->FullPath == _selectedNode->FullPath) {
-						SelectNode(root.get());
-						break;
-					}
-				}
-			}
-		}
-		_selectedValueIndex = -1;
-		_editingValueIndex = -1;
-		_openEditPopup = false;
-		_keyWritable = false;
-		*_editBuffer = '\0';
-		*_editStatus = '\0';
-		LoggerView::AddLog(LoggerView::UserModeLog, "Remote registry browser refreshed");
+	// Keep the current remote tree and values when a refresh request fails.
+	if (RemoteClient::IsRemoteMode() && _selectedNode) {
+		_selectedNode->Enumerated = false;
+		EnsureChildrenEnumerated(*_selectedNode);
+		EnumerateValues();
 		return;
 	}
-
+	const auto selectedPath = _selectedNode ? _selectedNode->FullPath : std::wstring();
+	_selectedNode = nullptr;
 	_roots = CreateHiveRoots();
-	if (!_roots.empty()) {
-		if (_selectedNode == nullptr)
-			SelectNode(_roots.front().get());
-		else {
-			for (auto& root : _roots) {
-				if (root->FullPath == _selectedNode->FullPath) {
-					SelectNode(root.get());
-					break;
-				}
-			}
-		}
-	}
-	_selectedValueIndex = -1;
-	_editingValueIndex = -1;
-	_openEditPopup = false;
-	_keyWritable = false;
-	*_editBuffer = '\0';
-	*_editStatus = '\0';
+	_values.clear();
+	_selectedValueIndex = _editingValueIndex = -1;
+	_openEditPopup = _keyWritable = false;
+	*_editBuffer = *_editStatus = 0;
+	if (!selectedPath.empty()) NavigateToPath(selectedPath);
+	if (!_selectedNode && !_roots.empty()) SelectNode(_roots.front().get());
 	LoggerView::AddLog(LoggerView::UserModeLog, "Registry browser refreshed");
 }
 
@@ -542,7 +429,7 @@ void RegistryView::BuildNode(RegistryNode& node) {
 	if (node.Children.empty() && node.Enumerated)
 		flags |= ImGuiTreeNodeFlags_Leaf;
 
-	std::string label(node.Name.begin(), node.Name.end());
+	auto label = WideToUtf8(node.Name);
 	auto open = ImGui::TreeNodeEx(static_cast<void*>(&node), flags, "%s", label.c_str());
 	auto root = node.SubKeyPath.empty();
 	auto icon = RegistryIconCache::Get().GetTreeIcon(root);
@@ -607,9 +494,9 @@ void RegistryView::BuildValuesPane() {
 				!ContainsInsensitive(value.DataText, filter))
 				continue;
 
-			std::string name(value.Name.begin(), value.Name.end());
-			std::string type(value.TypeName.begin(), value.TypeName.end());
-			std::string data(value.DataText.begin(), value.DataText.end());
+			auto name = WideToUtf8(value.Name);
+			auto type = WideToUtf8(value.TypeName);
+			auto data = WideToUtf8(value.DataText);
 			std::string id = name + "##" + type + data;
 			int index = static_cast<int>(&value - _values.data());
 
@@ -649,8 +536,11 @@ void RegistryView::EnsureChildrenEnumerated(RegistryNode& node) {
 	if (node.Enumerated)
 		return;
 
-	if (RemoteClient::IsConnected()) {
+	if (RemoteClient::IsRemoteMode()) {
+		auto target = TargetToken::Capture();
 		auto children = RemoteClient::EnumRegistrySubKeys(node.FullPath);
+		const bool ok = RemoteClient::LastRequestSucceeded();
+		if (!ok || !target.IsCurrent()) return;
 		node.Children.clear();
 		node.Children.reserve(children.size());
 		for (const auto& remoteChild : children) {
@@ -703,6 +593,7 @@ void RegistryView::EnsureChildrenEnumerated(RegistryNode& node) {
 }
 
 void RegistryView::SelectNode(RegistryNode* node) {
+	if (_selectedNode != node) _values.clear();
 	_selectedNode = node;
 	_pathBufferDirty = true;
 	_keyWritable = ProbeWriteAccess();
@@ -782,12 +673,15 @@ void RegistryView::OpenEditDialog(int index) {
 }
 
 void RegistryView::EnumerateValues() {
-	_values.clear();
 	if (_selectedNode == nullptr)
 		return;
 
-	if (RemoteClient::IsConnected()) {
+	if (RemoteClient::IsRemoteMode()) {
+		auto target = TargetToken::Capture();
 		auto remoteValues = RemoteClient::EnumRegistryValues(_selectedNode->FullPath);
+		const bool ok = RemoteClient::LastRequestSucceeded();
+		if (!ok || !target.IsCurrent()) return;
+		_values.clear();
 		_values.reserve(remoteValues.size());
 		for (const auto& remoteValue : remoteValues) {
 			RegistryValue value;
@@ -796,7 +690,8 @@ void RegistryView::EnumerateValues() {
 			value.Type = remoteValue.Type;
 			value.TypeName = RegTypeToString(remoteValue.Type);
 			value.DataText = RegDataToString(remoteValue.Type, remoteValue.Data, remoteValue.DataSize);
-			value.EditText = RegDataToEditString(remoteValue.Type, remoteValue.Data, remoteValue.DataSize);
+			value.EditText.clear(); // Remote previews are never editable.
+			if (remoteValue.DataSize == sizeof(remoteValue.Data)) value.DataText += L" [limited preview]";
 			_values.push_back(std::move(value));
 		}
 		return;
@@ -813,6 +708,7 @@ void RegistryView::EnumerateValues() {
 		&valueCount, &maxValueNameLen, &maxValueDataLen, nullptr, nullptr) != ERROR_SUCCESS)
 		return;
 
+	_values.clear();
 	std::vector<wchar_t> valueName(maxValueNameLen + 2);
 	std::vector<BYTE> data(maxValueDataLen + sizeof(wchar_t) * 2);
 	for (DWORD index = 0; index < valueCount; index++) {
@@ -834,7 +730,7 @@ void RegistryView::EnumerateValues() {
 }
 
 bool RegistryView::ProbeWriteAccess() const {
-	if (RemoteClient::IsConnected())
+	if (RemoteClient::IsRemoteMode())
 		return false;
 
 	if (_selectedNode == nullptr)
@@ -853,7 +749,7 @@ bool RegistryView::ProbeWriteAccess() const {
 std::wstring RegistryView::GetEffectivePath() const {
 	if (_selectedNode == nullptr)
 		return {};
-	if (RemoteClient::IsConnected())
+	if (RemoteClient::IsRemoteMode())
 		return _selectedNode->FullPath;
 	if (_selectedNode->RootKey != HKEY_CLASSES_ROOT)
 		return _selectedNode->FullPath;
@@ -874,7 +770,7 @@ std::wstring RegistryView::GetEffectivePath() const {
 std::string RegistryView::GetAccessStatusText() const {
 	if (_selectedNode == nullptr)
 		return "No key selected";
-	if (RemoteClient::IsConnected())
+	if (RemoteClient::IsRemoteMode())
 		return "Remote (read-only)";
 	if (_keyWritable)
 		return "Writable";
@@ -896,7 +792,7 @@ void RegistryView::SyncEditorFromSelection() {
 }
 
 bool RegistryView::SaveSelectedValue() {
-	if (RemoteClient::IsConnected()) {
+	if (RemoteClient::IsRemoteMode()) {
 		strcpy_s(_editStatus, "Remote registry editing is not implemented.");
 		return false;
 	}
@@ -1044,3 +940,5 @@ std::vector<std::unique_ptr<RegistryView::RegistryNode>> RegistryView::CreateHiv
 	}
 	return roots;
 }
+
+void RegistryView::ResetForTargetChange() { _selectedNode = nullptr; _roots.clear(); _values.clear(); _selectedValueIndex = _editingValueIndex = -1; _openEditPopup = _keyWritable = false; _editBuffer[0] = _editStatus[0] = _pathBuffer[0] = 0; _pathBufferDirty = false; }

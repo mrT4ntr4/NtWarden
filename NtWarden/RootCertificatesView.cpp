@@ -2,6 +2,7 @@
 #include "imgui.h"
 #include "RootCertificatesView.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include "LoggerView.h"
 #include <wincrypt.h>
 
@@ -81,10 +82,13 @@ void RootCertificatesView::BuildWindow() {
 }
 
 void RootCertificatesView::Refresh() {
-	_certificates.clear();
+	auto target = TargetToken::Capture();
 
-	if (RemoteClient::IsConnected()) {
+	if (target.Remote) {
 		auto remote = RemoteClient::GetCertificates();
+		const bool ok = RemoteClient::LastRequestSucceeded();
+		if (!ok || !target.IsCurrent()) return;
+		_certificates.clear();
 		for (const auto& c : remote) {
 			CertificateInfo info;
 			int chars;
@@ -108,6 +112,8 @@ void RootCertificatesView::Refresh() {
 		LoggerView::AddLog(LoggerView::UserModeLog, "Loaded %d root certificates (remote)", static_cast<int>(_certificates.size()));
 		return;
 	}
+
+	_certificates.clear();
 
 	struct StoreTarget {
 		DWORD Location;
@@ -173,3 +179,5 @@ void RootCertificatesView::BuildTable() {
 		EndTable();
 	}
 }
+
+void RootCertificatesView::ResetForTargetChange() { _certificates.clear(); }

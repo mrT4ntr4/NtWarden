@@ -28,12 +28,14 @@ void IrpDispatchView::QueryDriver(const wchar_t* driverName) {
 	char selected[256]{};
 	::WideCharToMultiByte(CP_ACP, 0, driverCopy.c_str(), -1, selected, sizeof(selected), nullptr, nullptr);
 	_selectedDriverDisplay = selected;
-	_queryFuture = std::async(std::launch::async, [driverCopy, selected]() -> std::vector<IrpEntry> {
-		std::vector<IrpEntry> entries;
+	_queryFuture = std::async(std::launch::async, [driverCopy, selected, target = TargetToken::Capture()]() {
+		TargetResult<std::vector<IrpEntry>> query{ target };
+		auto& entries = query.Value;
+		if (!target.IsCurrent()) return query;
 
 		IRP_DISPATCH_RESULT result{};
 		bool ok;
-		if (RemoteClient::IsConnected()) {
+		if (target.Remote) {
 			ok = RemoteClient::GetIrpDispatch(selected, result);
 		}
 		else {
@@ -41,34 +43,13 @@ void IrpDispatchView::QueryDriver(const wchar_t* driverName) {
 		}
 		if (!ok) {
 			LoggerView::AddLog(LoggerView::UserModeLog, "IRP Dispatch: failed to query driver");
-			return entries;
+			return query;
 		}
 
-		unsigned long moduleCount = 0;
-		bool remote = RemoteClient::IsConnected();
-		bool snapshotOk = remote ? RemoteClient::CreateModuleSnapshot(moduleCount) : DriverHelper::CreateModuleSnapshot(moduleCount);
-
-		std::vector<KERNEL_MODULE_ENTRY> modules;
-		if (snapshotOk) {
-			modules.reserve(moduleCount);
-			constexpr unsigned long pageSize = 64;
-			std::vector<KERNEL_MODULE_ENTRY> page(pageSize);
-			for (unsigned long start = 0; start < moduleCount; start += pageSize) {
-				unsigned long returned = 0;
-				auto requestCount = (std::min)(pageSize, moduleCount - start);
-				bool pageOk = remote
-					? RemoteClient::QueryModulePage(start, requestCount, page.data(), returned)
-					: DriverHelper::QueryModulePage(start, requestCount, page.data(), returned);
-				if (!pageOk)
-					break;
-				for (unsigned long i = 0; i < returned; i++)
-					modules.push_back(page[i]);
-			}
-			if (remote)
-				RemoteClient::ReleaseModuleSnapshot();
-			else
-				DriverHelper::ReleaseModuleSnapshot();
-		}
+		bool snapshotOk = false;
+		auto modules = target.Remote ? RemoteClient::GetModuleSnapshot() : DriverHelper::GetModuleSnapshot(&snapshotOk);
+		if (target.Remote) snapshotOk = RemoteClient::LastRequestSucceeded();
+		if (!snapshotOk || !target.IsCurrent()) return query;
 
 		auto entryCount = (std::min)((unsigned long)IRP_MJ_MAXIMUM_FUNCTION_COUNT, result.Count);
 		for (unsigned long i = 0; i < entryCount; i++) {
@@ -93,18 +74,27 @@ void IrpDispatchView::QueryDriver(const wchar_t* driverName) {
 
 		LoggerView::AddLog(LoggerView::UserModeLog, "IRP Dispatch: analyzed %zu entries for %s",
 			entries.size(), selected);
-		return entries;
+		query.Succeeded = true;
+		return query;
 	});
 }
 
-void IrpDispatchView::BuildWindow() {
+void IrpDispatchView::PollAsyncResults() {
 	if (_loading && _queryFuture.valid() &&
 		_queryFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_entries = _queryFuture.get();
-		_queried = true;
 		_loading = false;
+		try {
+			auto result = _queryFuture.get();
+			if (result.CanPublish()) { _entries = std::move(result.Value); _queried = true; }
+		} catch (...) {
+			LoggerView::AddLog(LoggerView::UserModeLog, "IRP Dispatch: async query failed");
+		}
 	}
 
+}
+
+void IrpDispatchView::BuildWindow() {
+	PollAsyncResults();
 	ImGui::InputText("Driver Object", _driverNameBuf, sizeof(_driverNameBuf));
 	ImGui::SameLine();
 	if (ImGui::Button("Query")) {
@@ -161,3 +151,5 @@ void IrpDispatchView::RefreshNow() {
 	::MultiByteToWideChar(CP_ACP, 0, _driverNameBuf, -1, wide, _countof(wide));
 	QueryDriver(wide);
 }
+
+void IrpDispatchView::ResetForTargetChange() { _entries.clear(); _selectedDriverDisplay.clear(); _driverNameBuf[0] = 0; _queried = false; }

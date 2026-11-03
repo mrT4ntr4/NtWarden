@@ -20,6 +20,7 @@ struct MiniFilterInstanceEntry {
 class MiniFilterView {
 public:
 	void BuildWindow();
+	void ResetForTargetChange();
 	void Refresh();
 
 private:

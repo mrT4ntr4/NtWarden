@@ -732,7 +732,9 @@ bool DriverHelper::RemoveDriver() {
 
 const wchar_t* DriverHelper::GetLastErrorText() {
 	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
-	return _lastErrorText;
+	thread_local std::wstring copy;
+	copy = _lastErrorText;
+	return copy.c_str();
 }
 
 bool DriverHelper::VerifyLoadedDriverVersion() {

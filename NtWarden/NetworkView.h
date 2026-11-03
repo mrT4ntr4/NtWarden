@@ -5,6 +5,7 @@
 #include "ProcessInfo.h"
 #include "ViewBase.h"
 #include <future>
+#include "TargetToken.h"
 #include "WinSysProtocol.h"
 
 class NetworkView : public ViewBase {
@@ -13,6 +14,8 @@ public:
 
 	void BuildWindow();
 	void RefreshNow();
+	void ResetForTargetChange();
+	void PollAsyncResults();
 
 private:
 	void BuildToolBar();
@@ -37,6 +40,6 @@ private:
 	std::vector<std::shared_ptr<WinSys::Connection>> _remoteConnections;
 
 	// Async remote fetch
-	std::future<std::vector<ConnectionNet>> _remoteFuture;
+	std::future<TargetResult<std::vector<ConnectionNet>>> _remoteFuture;
 	bool _remoteFetchPending = false;
 };

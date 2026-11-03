@@ -2,6 +2,7 @@
 #include "imgui.h"
 #include "ETWView.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include "LoggerView.h"
 #include <evntrace.h>
 #include <tdh.h>
@@ -78,11 +79,17 @@ void ETWView::BuildToolBar()
 }
 
 void ETWView::Refresh() {
-	_sessions.clear();
-	_providers.clear();
+	auto target = TargetToken::Capture();
 
-	if (RemoteClient::IsConnected()) {
+	if (target.Remote) {
 		auto remoteSessions = RemoteClient::GetEtwSessions();
+		const bool firstOk = RemoteClient::LastRequestSucceeded();
+		if (!firstOk || !target.IsCurrent()) return;
+		auto remoteProviders = RemoteClient::GetEtwProviders();
+		const bool secondOk = RemoteClient::LastRequestSucceeded();
+		if (!secondOk || !target.IsCurrent()) return;
+		_sessions.clear();
+		_providers.clear();
 		for (const auto& s : remoteSessions) {
 			SessionInfo info;
 			int chars = ::MultiByteToWideChar(CP_UTF8, 0, s.Name, -1, nullptr, 0);
@@ -96,7 +103,7 @@ void ETWView::Refresh() {
 			_sessions.push_back(std::move(info));
 		}
 
-		auto remoteProviders = RemoteClient::GetEtwProviders();
+
 		for (const auto& p : remoteProviders) {
 			ProviderInfo info;
 			int chars = ::MultiByteToWideChar(CP_UTF8, 0, p.Name, -1, nullptr, 0);
@@ -113,6 +120,9 @@ void ETWView::Refresh() {
 		LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu ETW sessions, %zu providers (remote)", _sessions.size(), _providers.size());
 		return;
 	}
+
+	_sessions.clear();
+	_providers.clear();
 
 	constexpr ULONG maxSessionCount = 64;
 	std::vector<std::vector<BYTE>> sessionBuffers;
@@ -232,3 +242,5 @@ void ETWView::BuildProvidersTable() {
 }
 
 
+
+void ETWView::ResetForTargetChange() { _sessions.clear(); _providers.clear(); }

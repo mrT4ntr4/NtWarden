@@ -7,6 +7,7 @@ class CiPolicyView : public ViewBase {
 public:
 	CiPolicyView();
 	void BuildWindow();
+	void ResetForTargetChange();
 	void RefreshNow();
 
 	void ScanCiPolicy();

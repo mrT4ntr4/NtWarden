@@ -2,6 +2,7 @@
 #include "imgui.h"
 #include "HypervisorHookView.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include "LoggerView.h"
 #include <intrin.h>
 
@@ -14,10 +15,13 @@ void HypervisorHookView::RefreshNow() { ScanHypervisorHooks(); MarkUpdated(); }
 void HypervisorHookView::BuildWindow() { BuildHypervisorHookTable(); }
 
 void HypervisorHookView::ScanHypervisorHooks() {
-	_hypervisorHooks.clear();
+	auto target = TargetToken::Capture();
 
-	if (RemoteClient::IsConnected()) {
+	if (target.Remote) {
 		auto remoteEntries = RemoteClient::GetHypervisorHooks();
+		const bool ok = RemoteClient::LastRequestSucceeded();
+		if (!ok || !target.IsCurrent()) return;
+		_hypervisorHooks.clear();
 		for (auto& re : remoteEntries) {
 			HypervisorHookEntry entry;
 			entry.FunctionName = re.FunctionName;
@@ -28,6 +32,8 @@ void HypervisorHookView::ScanHypervisorHooks() {
 		}
 		return;
 	}
+
+	_hypervisorHooks.clear();
 
 	int cpuInfo[4]{};
 
@@ -146,3 +152,5 @@ void HypervisorHookView::BuildHypervisorHookTable() {
 		EndTable();
 	}
 }
+
+void HypervisorHookView::ResetForTargetChange() { _hypervisorHooks.clear(); }

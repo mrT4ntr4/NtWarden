@@ -21,6 +21,7 @@ public:
 
 	ObjectManagerView();
 	void BuildWindow();
+	void ResetForTargetChange();
 	void Refresh();
 
 private:

@@ -8,6 +8,7 @@ class KernelIntegrityView : public ViewBase {
 public:
 	KernelIntegrityView();
 	void BuildWindow();
+	void ResetForTargetChange();
 	void RefreshNow();
 
 	void ScanKernelIntegrity();

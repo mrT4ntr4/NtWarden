@@ -39,8 +39,9 @@ const char* ProcessObjectsView::ProtectionTypeToString(unsigned char type) {
 	}
 }
 
-ProcessObjectsView::PdbResult ProcessObjectsView::ResolveEprocessOffsetsAsync() {
-	PdbResult result;
+ProcessObjectsView::PdbResult ProcessObjectsView::ResolveEprocessOffsetsAsync(TargetToken target) {
+	PdbResult result; result.Target = target;
+	if (!target.IsCurrent()) return result;
 
 	// Use a unique pseudo-handle to avoid conflicts with SymbolView's SymInitialize
 	SymbolHelper symbolHelper((HANDLE)0x4321);
@@ -57,7 +58,7 @@ ProcessObjectsView::PdbResult ProcessObjectsView::ResolveEprocessOffsetsAsync() 
 	GetCurrentDirectoryW(MAX_PATH, cacheDir);
 	std::wstring symbolCacheDir = std::wstring(cacheDir) + L"\\Symbols";
 
-	if (RemoteClient::IsConnected()) {
+	if (target.Remote) {
 		// Remote: get kernel base info from the server
 		KernelBaseInfoNet kbInfo{};
 		if (!RemoteClient::GetKernelBase(kbInfo) || kbInfo.KernelBase == 0) {
@@ -192,7 +193,7 @@ ProcessObjectsView::PdbResult ProcessObjectsView::ResolveEprocessOffsetsAsync() 
 
 	if (resolved > 0) {
 		offsets.Valid = 1;
-		bool offsetsSent = RemoteClient::IsConnected() ? RemoteClient::SendEprocessOffsets(offsets) : DriverHelper::SendEprocessOffsets(offsets);
+		bool offsetsSent = target.IsCurrent() && (target.Remote ? RemoteClient::SendEprocessOffsets(offsets, target.Generation) : DriverHelper::SendEprocessOffsets(offsets));
 		if (offsetsSent) {
 			result.resolved = true;
 			result.hasDetailedFields = true;
@@ -215,17 +216,21 @@ ProcessObjectsView::PdbResult ProcessObjectsView::ResolveEprocessOffsetsAsync() 
 }
 
 void ProcessObjectsView::ResolveEprocessOffsets() {
-	if (_pdbResolutionAttempted)
+	if (_pdbResolutionAttempted || _pdbResolving)
 		return;
 	_pdbResolutionAttempted = true;
 	_pdbResolving = true;
 	_pdbStatus = "Resolving PDB symbols...";
 	LoggerView::AddLog(LoggerView::UserModeLog, "Process Objects: Starting async PDB resolution...");
-	_pdbFuture = std::async(std::launch::async, ResolveEprocessOffsetsAsync);
+	_pdbFuture = std::async(std::launch::async, ResolveEprocessOffsetsAsync, TargetToken::Capture());
 }
 
 void ProcessObjectsView::RefreshProcesses() {
-	auto entries = RemoteClient::IsConnected() ? RemoteClient::GetProcessObjects() : DriverHelper::GetProcessObjects();
+	auto target = TargetToken::Capture();
+	auto entries = target.Remote ? RemoteClient::GetProcessObjects() : DriverHelper::GetProcessObjects();
+	const bool ok = !target.Remote || RemoteClient::LastRequestSucceeded();
+	if (!ok || !target.IsCurrent()) return;
+	_selectedProcess.reset();
 	_processes.clear();
 	_processes.reserve(entries.size());
 
@@ -296,43 +301,7 @@ void ProcessObjectsView::BuildWindow() {
 	if (!_pdbResolutionAttempted)
 		ResolveEprocessOffsets();
 
-	// Poll async PDB resolution
-	if (_pdbResolving && _pdbFuture.valid() &&
-		_pdbFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		auto result = _pdbFuture.get();
-		_pdbOffsetsResolved = result.resolved;
-		_pdbHasDetailedFields = result.hasDetailedFields;
-		_pdbStatus = result.status;
-		_pdbResolving = false;
-
-		// Auto-refresh now that offsets are available to the driver
-		if (_pdbOffsetsResolved)
-			RefreshProcesses();
-	}
-
-	// Poll async cross-check
-	if (_crossCheckRunning && _crossCheckFuture.valid() &&
-		_crossCheckFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		auto result = _crossCheckFuture.get();
-		_crossCheckHeader = result.header;
-		_crossCheckEntries.clear();
-		_crossCheckEntries.reserve(result.entries.size());
-		for (auto& e : result.entries) {
-			CrossCheckRow row;
-			row.ProcessId = e.ProcessId;
-			row.EprocessAddress = e.EprocessAddress;
-			row.ImageName = e.ImageName;
-			row.Sources = e.Sources;
-			_crossCheckEntries.push_back(std::move(row));
-		}
-		_crossCheckRan = true;
-		_crossCheckRunning = false;
-		_showCrossCheck = _crossCheckHeader.SuspiciousCount > 0;
-		LoggerView::AddLog(LoggerView::UserModeLog,
-			"DKOM Cross-Check: ActiveLinks=%u, CidTable=%u, Total=%u, Suspicious=%u",
-			_crossCheckHeader.ActiveLinksCount, _crossCheckHeader.CidTableCount,
-			_crossCheckHeader.TotalEntries, _crossCheckHeader.SuspiciousCount);
-	}
+	PollAsyncResults();
 
 	BuildToolBar();
 	BuildCrossCheckPanel();
@@ -651,12 +620,16 @@ void ProcessObjectsView::BuildTable() {
 }
 
 void ProcessObjectsView::RunCrossCheck() {
+	if (_crossCheckRunning) return;
 	_crossCheckRunning = true;
-	_crossCheckEntries.clear();
 	LoggerView::AddLog(LoggerView::UserModeLog, "DKOM Cross-Check: Starting async scan...");
 
-	_crossCheckFuture = std::async(std::launch::async, []() {
-		return RemoteClient::IsConnected() ? RemoteClient::CrossCheckProcesses() : DriverHelper::CrossCheckProcesses();
+	_crossCheckFuture = std::async(std::launch::async, [target = TargetToken::Capture()]() {
+		TargetResult<DriverHelper::CrossCheckResult> result{ target };
+		if (!target.IsCurrent()) return result;
+		result.Value = target.Remote ? RemoteClient::CrossCheckProcesses() : DriverHelper::CrossCheckProcesses();
+		result.Succeeded = !target.Remote || RemoteClient::LastRequestSucceeded();
+		return result;
 	});
 }
 
@@ -835,4 +808,58 @@ void ProcessObjectsView::BuildDetailsPanel() {
 
 		EndTable();
 	}
+}
+
+void ProcessObjectsView::PollAsyncResults() {
+	// Poll async PDB resolution
+	if (_pdbResolving && _pdbFuture.valid() &&
+		_pdbFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+		auto result = _pdbFuture.get();
+		_pdbResolving = false;
+		if (result.Target.IsCurrent()) {
+		_pdbOffsetsResolved = result.resolved;
+		_pdbHasDetailedFields = result.hasDetailedFields;
+		_pdbStatus = result.status;
+		_pdbResolving = false;
+
+		// Auto-refresh now that offsets are available to the driver
+		if (_pdbOffsetsResolved)
+			RefreshProcesses();
+		}
+	}
+
+	// Poll async cross-check
+	if (_crossCheckRunning && _crossCheckFuture.valid() &&
+		_crossCheckFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+		auto query = _crossCheckFuture.get();
+		_crossCheckRunning = false;
+		if (query.CanPublish()) {
+		auto& result = query.Value;
+		_crossCheckHeader = result.header;
+		_crossCheckEntries.clear();
+		_crossCheckEntries.reserve(result.entries.size());
+		for (auto& e : result.entries) {
+			CrossCheckRow row;
+			row.ProcessId = e.ProcessId;
+			row.EprocessAddress = e.EprocessAddress;
+			row.ImageName = e.ImageName;
+			row.Sources = e.Sources;
+			_crossCheckEntries.push_back(std::move(row));
+		}
+		_crossCheckRan = true;
+		_crossCheckRunning = false;
+		_showCrossCheck = _crossCheckHeader.SuspiciousCount > 0;
+		LoggerView::AddLog(LoggerView::UserModeLog,
+			"DKOM Cross-Check: ActiveLinks=%u, CidTable=%u, Total=%u, Suspicious=%u",
+			_crossCheckHeader.ActiveLinksCount, _crossCheckHeader.CidTableCount,
+			_crossCheckHeader.TotalEntries, _crossCheckHeader.SuspiciousCount);
+		}
+	}
+
+}
+
+void ProcessObjectsView::ResetForTargetChange() {
+	_processes.clear(); _selectedProcess.reset(); _loaded = false;
+	_pdbResolutionAttempted = _pdbOffsetsResolved = _pdbHasDetailedFields = false; _pdbStatus.clear();
+	_crossCheckEntries.clear(); _crossCheckHeader = {}; _crossCheckRan = _showCrossCheck = false; _crossCheckStatus.clear();
 }

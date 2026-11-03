@@ -6,6 +6,7 @@ class KernelTimersView : public ViewBase {
 public:
 	KernelTimersView();
 	void BuildWindow();
+	void ResetForTargetChange();
 	void Refresh();
 
 private:

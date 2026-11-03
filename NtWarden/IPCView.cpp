@@ -2,6 +2,7 @@
 #include "imgui.h"
 #include "IPCView.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include "LoggerView.h"
 
 #include <algorithm>
@@ -63,11 +64,17 @@ void IPCView::BuildToolBar() {
 }
 
 void IPCView::Refresh() {
-	_rpcEndpoints.clear();
-	_namedPipes.clear();
+	auto target = TargetToken::Capture();
 
-	if (RemoteClient::IsConnected()) {
+	if (target.Remote) {
 		auto remoteRpc = RemoteClient::GetRpcEndpoints();
+		const bool firstOk = RemoteClient::LastRequestSucceeded();
+		if (!firstOk || !target.IsCurrent()) return;
+		auto remotePipes = RemoteClient::GetNamedPipes();
+		const bool secondOk = RemoteClient::LastRequestSucceeded();
+		if (!secondOk || !target.IsCurrent()) return;
+		_rpcEndpoints.clear();
+		_namedPipes.clear();
 		for (const auto& r : remoteRpc) {
 			RpcEndpointInfo item;
 			int chars;
@@ -85,7 +92,7 @@ void IPCView::Refresh() {
 			_rpcEndpoints.push_back(std::move(item));
 		}
 
-		auto remotePipes = RemoteClient::GetNamedPipes();
+
 		for (const auto& p : remotePipes) {
 			NamedPipeInfo item;
 			int chars = ::MultiByteToWideChar(CP_UTF8, 0, p.Name, -1, nullptr, 0);
@@ -95,6 +102,8 @@ void IPCView::Refresh() {
 		}
 	}
 	else {
+		_rpcEndpoints.clear();
+		_namedPipes.clear();
 		RPC_EP_INQ_HANDLE inquiry = nullptr;
 		auto status = ::RpcMgmtEpEltInqBegin(
 			nullptr,
@@ -231,3 +240,5 @@ void IPCView::BuildNamedPipesTable() {
 		EndTable();
 	}
 }
+
+void IPCView::ResetForTargetChange() { _rpcEndpoints.clear(); _namedPipes.clear(); }

@@ -3,6 +3,7 @@
 #include "DseStatusView.h"
 #include "LoggerView.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include <winternl.h>
 
 using namespace ImGui;
@@ -31,15 +32,15 @@ void DseStatusView::DecodeDseInfo(unsigned long ciOptions, unsigned long secureB
 }
 
 void DseStatusView::ScanDseStatus() {
-	_dseInfo = {};
-
-	if (RemoteClient::IsConnected()) {
+	auto target = TargetToken::Capture();
+	if (target.Remote) {
 		DseStatusNet net{};
-		if (RemoteClient::GetDseStatus(net))
+		if (RemoteClient::GetDseStatus(net) && target.IsCurrent())
 			DecodeDseInfo(net.gCiOptionsValue, net.SecureBootRegValue, net.VbsRegValue);
 		return;
 	}
 
+	_dseInfo = {};
 	unsigned long ciOptions = 0;
 	auto NtQSI = GetNtQSI();
 	if (NtQSI) {
@@ -106,3 +107,5 @@ void DseStatusView::BuildDsePanel() {
 	if (_dseInfo.DseEnabled && !_dseInfo.TestSigningEnabled && _dseInfo.SecureBootEnabled)
 		TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "System is well-protected: DSE + Secure Boot active.");
 }
+
+void DseStatusView::ResetForTargetChange() { _dseInfo = {}; }

@@ -7,6 +7,7 @@ public:
 	IPCView();
 
 	void BuildWindow();
+	void ResetForTargetChange();
 	void RefreshNow();
 
 private:

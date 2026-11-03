@@ -2,6 +2,7 @@
 #include "MiniFilterView.h"
 #include "ImGuiExt.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include "LoggerView.h"
 #include "Utils.h"
 #include <fltUser.h>
@@ -20,13 +21,12 @@ ImGuiTableFlags MiniFilterView::table_flags =
 	ImGuiTableFlags_Resizable;
 
 void MiniFilterView::Refresh() {
-	_filters.clear();
-	_instances.clear();
-	_selectedFilter = -1;
-	_selectedFilterName.clear();
-
-	if (RemoteClient::IsConnected()) {
+	auto target = TargetToken::Capture();
+	if (target.Remote) {
 		auto remote = RemoteClient::GetMiniFilters();
+		const bool ok = RemoteClient::LastRequestSucceeded();
+		if (!ok || !target.IsCurrent()) return;
+		_filters.clear(); _instances.clear(); _selectedFilter = -1; _selectedFilterName.clear();
 		for (const auto& m : remote) {
 			MiniFilterEntry entry{};
 			int chars;
@@ -44,6 +44,7 @@ void MiniFilterView::Refresh() {
 		return;
 	}
 
+	_filters.clear(); _instances.clear(); _selectedFilter = -1; _selectedFilterName.clear();
 	HANDLE hFind = INVALID_HANDLE_VALUE;
 	BYTE buffer[4096];
 	PFILTER_AGGREGATE_STANDARD_INFORMATION info;
@@ -117,11 +118,13 @@ void MiniFilterView::Refresh() {
 }
 
 static void EnumFilterInstances(const std::wstring& filterName, std::vector<MiniFilterInstanceEntry>& instances) {
-	instances.clear();
-
-	if (RemoteClient::IsConnected()) {
+	auto target = TargetToken::Capture();
+	if (target.Remote) {
 		auto narrow = Utils::WideToUtf8(filterName.c_str());
 		auto remote = RemoteClient::GetFilterInstances(narrow);
+		const bool ok = RemoteClient::LastRequestSucceeded();
+		if (!ok || !target.IsCurrent()) return;
+		instances.clear();
 		for (const auto& fi : remote) {
 			MiniFilterInstanceEntry inst{};
 			int chars;
@@ -136,6 +139,7 @@ static void EnumFilterInstances(const std::wstring& filterName, std::vector<Mini
 		return;
 	}
 
+	instances.clear();
 	HANDLE hFind = INVALID_HANDLE_VALUE;
 	BYTE buffer[4096];
 	DWORD bytesReturned = 0;
@@ -269,3 +273,5 @@ void MiniFilterView::BuildWindow() {
 		ImGui::TextDisabled("Select a filter above to see its instances");
 	}
 }
+
+void MiniFilterView::ResetForTargetChange() { _filters.clear(); _instances.clear(); _selectedFilter = -1; _selectedFilterName.clear(); _needsRefresh = true; _loadFailed = false; }

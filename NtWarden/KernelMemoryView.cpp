@@ -5,6 +5,7 @@
 #include "ImGuiExt.h"
 #include "NativeSystem.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include "LoggerView.h"
 
 namespace {
@@ -40,11 +41,17 @@ KernelMemoryView::KernelMemoryView() : ViewBase(5000) {
 }
 
 void KernelMemoryView::Refresh() {
-	_bigPool.clear();
-	_poolTags.clear();
+	auto target = TargetToken::Capture();
 
-	if (RemoteClient::IsConnected()) {
+	if (target.Remote) {
 		auto remoteBigPool = RemoteClient::GetBigPool();
+		const bool firstOk = RemoteClient::LastRequestSucceeded();
+		if (!firstOk || !target.IsCurrent()) return;
+		auto remotePoolTags = RemoteClient::GetPoolTags();
+		const bool secondOk = RemoteClient::LastRequestSucceeded();
+		if (!secondOk || !target.IsCurrent()) return;
+		_bigPool.clear();
+		_poolTags.clear();
 		_bigPool.reserve(remoteBigPool.size());
 		for (const auto& entry : remoteBigPool) {
 			BigPoolRow row{};
@@ -56,7 +63,7 @@ void KernelMemoryView::Refresh() {
 			_bigPool.push_back(std::move(row));
 		}
 
-		auto remotePoolTags = RemoteClient::GetPoolTags();
+
 		_poolTags.reserve(remotePoolTags.size());
 		for (const auto& entry : remotePoolTags) {
 			PoolTagRow row{};
@@ -71,6 +78,8 @@ void KernelMemoryView::Refresh() {
 		}
 	}
 	else {
+		_bigPool.clear();
+		_poolTags.clear();
 		if (auto buffer = QuerySystemInfoBuffer(SystemBigPoolInformationClass); !buffer.empty()) {
 			auto info = reinterpret_cast<PSYSTEM_BIGPOOL_INFORMATION>(buffer.data());
 			_bigPool.reserve(info->Count);
@@ -247,3 +256,5 @@ void KernelMemoryView::BuildPoolTagTable() {
 		ImGui::EndTable();
 	}
 }
+
+void KernelMemoryView::ResetForTargetChange() { _bigPool.clear(); _poolTags.clear(); }

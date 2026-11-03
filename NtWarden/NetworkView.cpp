@@ -36,6 +36,7 @@ void NetworkView::RefreshNow() {
 }
 
 void NetworkView::BuildWindow() {
+	PollAsyncResults();
 	BuildToolBar();
 	BuildConnectionsTable();
 }
@@ -83,36 +84,21 @@ namespace {
 }
 
 void NetworkView::RefreshConnections() {
-	if (RemoteClient::IsConnected()) {
+	PollAsyncResults();
+	if (RemoteClient::IsRemoteMode()) {
 		// Launch async fetch if not already pending
 		if (!_remoteFetchPending) {
-			_remoteFuture = std::async(std::launch::async, []() {
-				return RemoteClient::GetConnections();
+			auto target = TargetToken::Capture();
+			_remoteFuture = std::async(std::launch::async, [target]() {
+				TargetResult<std::vector<ConnectionNet>> result{ target };
+				if (!target.IsCurrent()) return result;
+				result.Value = RemoteClient::GetConnections();
+				result.Succeeded = RemoteClient::LastRequestSucceeded();
+				return result;
 			});
 			_remoteFetchPending = true;
 		}
-		// Check if async result is ready (non-blocking)
-		if (_remoteFetchPending && _remoteFuture.valid() &&
-			_remoteFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-			auto netConns = _remoteFuture.get();
-			_remoteFetchPending = false;
-			_remoteConnections.clear();
-			_remoteConnections.reserve(netConns.size());
-			_processNames.clear();
-			for (auto& nc : netConns) {
-				auto c = std::make_shared<WinSys::Connection>();
-				c->State = (MIB_TCP_STATE)nc.State;
-				c->Pid = nc.Pid;
-				c->Type = (WinSys::ConnectionType)nc.Type;
-				c->LocalPort = nc.LocalPort;
-				c->RemotePort = nc.RemotePort;
-				memcpy(c->ucLocalAddress, nc.LocalAddress, 16);
-				memcpy(c->ucRemoteAddress, nc.RemoteAddress, 16);
-				c->ModuleName = Utf8ToWideNet(nc.ModuleName);
-				_remoteConnections.push_back(c);
-			}
-			LoggerView::AddLog(LoggerView::UserModeLog, "Remote EnumConnections returned with %d items!", (int)netConns.size());
-		}
+
 		return;
 	}
 
@@ -157,7 +143,7 @@ void NetworkView::BuildConnectionsTable() {
 			specs->SpecsDirty = false;
 		}
 
-		const auto& connections = RemoteClient::IsConnected() ? _remoteConnections : _tracker.GetConnections();
+		const auto& connections = RemoteClient::IsRemoteMode() ? _remoteConnections : _tracker.GetConnections();
 		std::vector<int> visibleRows;
 		visibleRows.reserve(connections.size());
 		for (int i = 0; i < static_cast<int>(connections.size()); i++) {
@@ -283,3 +269,32 @@ std::wstring NetworkView::FormatEndpoint(const WinSys::Connection& conn, bool lo
 uint16_t NetworkView::FormatPort(DWORD port) {
 	return static_cast<uint16_t>(((port & 0xff) << 8) | ((port >> 8) & 0xff));
 }
+
+void NetworkView::PollAsyncResults() {
+		// Check if async result is ready (non-blocking)
+		if (_remoteFetchPending && _remoteFuture.valid() &&
+			_remoteFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+			auto result = _remoteFuture.get();
+			_remoteFetchPending = false;
+			if (!result.CanPublish()) return;
+			auto& netConns = result.Value;
+			_remoteConnections.clear();
+			_remoteConnections.reserve(netConns.size());
+			_processNames.clear();
+			for (auto& nc : netConns) {
+				auto c = std::make_shared<WinSys::Connection>();
+				c->State = (MIB_TCP_STATE)nc.State;
+				c->Pid = nc.Pid;
+				c->Type = (WinSys::ConnectionType)nc.Type;
+				c->LocalPort = nc.LocalPort;
+				c->RemotePort = nc.RemotePort;
+				memcpy(c->ucLocalAddress, nc.LocalAddress, 16);
+				memcpy(c->ucRemoteAddress, nc.RemoteAddress, 16);
+				c->ModuleName = Utf8ToWideNet(nc.ModuleName);
+				_remoteConnections.push_back(c);
+			}
+			LoggerView::AddLog(LoggerView::UserModeLog, "Remote EnumConnections returned with %d items!", (int)netConns.size());
+		}
+}
+
+void NetworkView::ResetForTargetChange() { _remoteConnections.clear(); _processNames.clear(); }

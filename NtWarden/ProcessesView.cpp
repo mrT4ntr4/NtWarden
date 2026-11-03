@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "ProcessIdentity.h"
 #include "imgui.h"
 #include "ProcessesView.h"
 #include <algorithm>
@@ -234,29 +235,73 @@ namespace {
 
 ProcessesView::ProcessesView() : ViewBase(5000) { }
 
+void ProcessesView::ResetForTargetChange() {
+	_selectedProcess.reset(); _processes.clear(); _processesEx.clear();
+	_modalOpen = _killFailed = false;
+	for (auto& [key, props] : _processProperties) {
+		props->ResetForTargetChange();
+		_retiredProperties.push_back(std::move(props));
+	}
+	_processProperties.clear();
+	for (auto& [key, window] : _processSecurityWindows) {
+		window->WindowOpen = false;
+		window->View.SetTargetPid(0);
+		_retiredSecurityWindows.push_back(std::move(window));
+	}
+	_processSecurityWindows.clear();
+}
+
+void ProcessesView::PollAsyncResults() {
+	for (auto it = _retiredProperties.begin(); it != _retiredProperties.end();) {
+		(*it)->RefreshHandles();
+		if (!(*it)->IsHandleRefreshPending()) it = _retiredProperties.erase(it);
+		else ++it;
+	}
+	for (auto it = _retiredSecurityWindows.begin(); it != _retiredSecurityWindows.end();) {
+		(*it)->View.PollAsyncResults();
+		if (!(*it)->View.HasPendingAsync()) it = _retiredSecurityWindows.erase(it);
+		else ++it;
+	}
+	if (_remoteFetchPending && _remoteFuture.valid() &&
+		_remoteFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+		auto result = _remoteFuture.get(); _remoteFetchPending = false;
+		if (result.CanPublish()) {
+			auto selectedKey = _selectedProcess ? _selectedProcess->Key : WinSys::ProcessOrThreadKey{};
+			_selectedProcess.reset(); _processes.clear(); _processesEx.clear();
+			for (auto& item : result.Value) {
+				auto process = ProcessInfoFromNet(item);
+				if (process->Key == selectedKey) _selectedProcess = process;
+				_processes.push_back(std::move(process));
+			}
+			if (_sortColumn >= 0) DoSort(_sortColumn, _sortAscending);
+			MarkUpdated();
+		}
+	}
+	for (auto it = _processProperties.begin(); it != _processProperties.end();) {
+		it->second->RefreshHandles();
+		if (!it->second->WindowOpen && !it->second->IsHandleRefreshPending()) it = _processProperties.erase(it);
+		else ++it;
+	}
+	for (auto it = _processSecurityWindows.begin(); it != _processSecurityWindows.end();) {
+		it->second->View.PollAsyncResults();
+		if (!it->second->WindowOpen && !it->second->View.HasPendingAsync()) it = _processSecurityWindows.erase(it);
+		else ++it;
+	}
+}
+
 void ProcessesView::RefreshNow() {
-	if (RemoteClient::IsConnected()) {
-		// Launch async fetch if not already pending
+	PollAsyncResults();
+	if (RemoteClient::IsRemoteMode()) {
 		if (!_remoteFetchPending) {
-			_remoteFuture = std::async(std::launch::async, []() {
-				return RemoteClient::GetProcesses();
+			auto target = TargetToken::Capture();
+			_remoteFuture = std::async(std::launch::async, [target]() {
+				TargetResult<std::vector<ProcessInfoNet>> result{ target };
+				if (!target.IsCurrent()) return result;
+				result.Value = RemoteClient::GetProcesses();
+				result.Succeeded = RemoteClient::LastRequestSucceeded();
+				return result;
 			});
 			_remoteFetchPending = true;
-		}
-		// Check if async result is ready (non-blocking)
-		if (_remoteFetchPending && _remoteFuture.valid() &&
-			_remoteFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-			auto netProcs = _remoteFuture.get();
-			_remoteFetchPending = false;
-			_processes.clear();
-			_processes.reserve(netProcs.size());
-			_processesEx.clear();
-			for (auto& np : netProcs)
-				_processes.push_back(ProcessInfoFromNet(np));
-			if (_specs)
-				DoSort(_specs->ColumnIndex, _specs->SortDirection == ImGuiSortDirection_Ascending);
-			LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu processes (remote)", _processes.size());
-			MarkUpdated();
 		}
 		return;
 	}
@@ -271,20 +316,21 @@ void ProcessesView::RefreshNow() {
 		_processes = _pm.GetProcesses();
 	else
 		DoUpdate();
-	if (_specs)
-		DoSort(_specs->ColumnIndex, _specs->SortDirection == ImGuiSortDirection_Ascending);
+	if (_sortColumn >= 0)
+		DoSort(_sortColumn, _sortAscending);
 	MarkUpdated();
 }
 
 void ProcessesView::BuildWindow() {
+	PollAsyncResults();
 	BuildToolBar();
 	BuildTable();
 	std::vector<WinSys::ProcessOrThreadKey> keys;
 	for (const auto& [key, p] : _processProperties) {
 		if (p->WindowOpen)
 			BuildPropertiesWindow(p.get());
-		else
-			keys.push_back(p->GetProcess()->Key);
+		else if (!p->IsHandleRefreshPending())
+			keys.push_back(key);
 	}
 
 	for (auto& key : keys)
@@ -303,35 +349,36 @@ void ProcessesView::BuildWindow() {
 }
 
 void ProcessesView::DoSort(int col, bool asc) {
-	const bool remote = RemoteClient::IsConnected();
-	std::sort(_processes.begin(), _processes.end(), [=](const auto& p1, const auto& p2) {
-		switch (col) {
-		case 0: return SortHelper::SortStrings(p1->GetImageName(), p2->GetImageName(), asc);
-		case 1: return SortHelper::SortNumbers(p1->Id, p2->Id, asc);
-		case 2: return SortHelper::SortStrings(remote ? std::wstring() : GetProcessInfoEx(p1.get()).UserName(), remote ? std::wstring() : GetProcessInfoEx(p2.get()).UserName(), asc);
-		case 3: return SortHelper::SortNumbers(p1->SessionId, p2->SessionId, asc);
-		case 4: return SortHelper::SortNumbers(p1->CPU, p2->CPU, asc);
-		case 5: return SortHelper::SortNumbers(p1->ParentId, p2->ParentId, asc);
-		case 6: return SortHelper::SortNumbers(p1->CreateTime, p2->CreateTime, asc);
-		case 7: return SortHelper::SortNumbers(p1->PrivatePageCount, p2->PrivatePageCount, asc);
-		case 8: return SortHelper::SortNumbers(p1->BasePriority, p2->BasePriority, asc);
-		case 9: return SortHelper::SortNumbers(p1->ThreadCount, p2->ThreadCount, asc);
-		case 10: return SortHelper::SortNumbers(p1->HandleCount, p2->HandleCount, asc);
-		case 11: return SortHelper::SortNumbers(p1->WorkingSetSize, p2->WorkingSetSize, asc);
-		case 12: return SortHelper::SortStrings(remote ? p1->GetNativeImagePath() : GetProcessInfoEx(p1.get()).GetExecutablePath(), remote ? p2->GetNativeImagePath() : GetProcessInfoEx(p2.get()).GetExecutablePath(), asc);
-		case 13: return SortHelper::SortNumbers(p1->KernelTime + p1->UserTime, p2->KernelTime + p2->UserTime, asc);
-		case 14: return SortHelper::SortNumbers(p1->PeakThreads, p2->PeakThreads, asc);
-		case 15: return SortHelper::SortNumbers(p1->VirtualSize, p2->VirtualSize, asc);
-		case 16: return SortHelper::SortNumbers(p1->PeakWorkingSetSize, p2->PeakWorkingSetSize, asc);
-		case 17: return SortHelper::SortNumbers(
-			remote ? 0 : static_cast<int>(GetProcessInfoEx(p1.get()).GetAttributes(_pm)),
-			remote ? 0 : static_cast<int>(GetProcessInfoEx(p2.get()).GetAttributes(_pm)),
-			asc);
-		case 18: return SortHelper::SortNumbers(p1->PagedPoolUsage, p2->PagedPoolUsage, asc);
-
+	// Freeze async metadata before sorting: comparator keys must not change.
+	struct Keys { std::wstring User, Path; int Attributes{}; };
+	std::unordered_map<const WinSys::ProcessInfo*, Keys> keys;
+	const bool remote = RemoteClient::IsRemoteMode();
+	if (col == 2 || col == 10 || col == 11) for (const auto& p : _processes) {
+		auto& k = keys[p.get()];
+		if (remote) k.Path = p->GetNativeImagePath();
+		else {
+			auto& px = GetProcessInfoEx(p.get());
+			k.User = px.UserName(); k.Path = px.GetExecutablePath();
+			k.Attributes = static_cast<int>(px.GetAttributes(_pm));
 		}
-	return false;
-		});
+	}
+	std::sort(_processes.begin(), _processes.end(), [&](const auto& a, const auto& b) {
+		switch (col) {
+		case 0: return SortHelper::SortStrings(a->GetImageName(), b->GetImageName(), asc);
+		case 1: return SortHelper::SortNumbers(a->Id, b->Id, asc);
+		case 2: return SortHelper::SortStrings(keys.at(a.get()).User, keys.at(b.get()).User, asc);
+		case 3: return SortHelper::SortNumbers(a->SessionId, b->SessionId, asc);
+		case 4: return SortHelper::SortNumbers(a->CPU, b->CPU, asc);
+		case 5: return SortHelper::SortNumbers(a->ParentId, b->ParentId, asc);
+		case 6: return SortHelper::SortNumbers(a->PrivatePageCount, b->PrivatePageCount, asc);
+		case 7: return SortHelper::SortNumbers(a->ThreadCount, b->ThreadCount, asc);
+		case 8: return SortHelper::SortNumbers(a->HandleCount, b->HandleCount, asc);
+		case 9: return SortHelper::SortNumbers(a->WorkingSetSize, b->WorkingSetSize, asc);
+		case 10: return SortHelper::SortStrings(keys.at(a.get()).Path, keys.at(b.get()).Path, asc);
+		case 11: return SortHelper::SortNumbers(keys.at(a.get()).Attributes, keys.at(b.get()).Attributes, asc);
+		}
+		return false;
+	});
 }
 
 ProcessInfoEx& ProcessesView::GetProcessInfoEx(WinSys::ProcessInfo* pi) const {
@@ -357,12 +404,13 @@ void ProcessesView::DoUpdate() {
 	}
 }
 
-bool ProcessesView::KillProcess(uint32_t id) {
-	auto process = WinSys::Process::OpenById(id, WinSys::ProcessAccessMask::Terminate);
+bool ProcessesView::KillProcess(WinSys::ProcessInfo* pi) {
+	if (RemoteClient::IsRemoteMode() || !pi) return false;
+	auto process = WinSys::Process::OpenById(pi->Id, WinSys::ProcessAccessMask::Terminate | WinSys::ProcessAccessMask::QueryLimitedInformation);
 	if (process == nullptr)
 		return false;
 
-	return process->Terminate();
+	return MatchesProcessIdentity(process->GetHandle(), pi->CreateTime) && process->Terminate();
 }
 
 bool ProcessesView::TryKillProcess(WinSys::ProcessInfo* pi, bool& success) {
@@ -375,7 +423,7 @@ bool ProcessesView::TryKillProcess(WinSys::ProcessInfo* pi, bool& success) {
 	if (result != MessageBoxResult::StillOpen) {
 		_modalOpen = false;
 		if (result == MessageBoxResult::OK) {
-			success = KillProcess(_selectedProcess->Id);
+			success = KillProcess(_selectedProcess.get());
 			if (success)
 				_selectedProcess.reset();
 		}
@@ -386,7 +434,7 @@ bool ProcessesView::TryKillProcess(WinSys::ProcessInfo* pi, bool& success) {
 
 void ProcessesView::BuildTable() {
 	auto& g = Globals::Get();
-	const bool remote = RemoteClient::IsConnected();
+	const bool remote = RemoteClient::IsRemoteMode();
 
 	//(ImVec2(size.x, size.y / 2));
 	if (BeginTable("procTable", 12, ImGuiTableFlags_BordersV * 0 | ImGuiTableFlags_Sortable |
@@ -412,48 +460,16 @@ void ProcessesView::BuildTable() {
 			TogglePause();
 		}
 
-		// Poll async remote fetch result (non-blocking)
-		if (RemoteClient::IsConnected()) {
-			if (_remoteFetchPending && _remoteFuture.valid() &&
-				_remoteFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-				auto netProcs = _remoteFuture.get();
-				_remoteFetchPending = false;
-				_processes.clear();
-				_processes.reserve(netProcs.size());
-				_processesEx.clear();
-				for (auto& np : netProcs)
-					_processes.push_back(ProcessInfoFromNet(np));
-				if (_specs)
-					DoSort(_specs->ColumnIndex, _specs->SortDirection == ImGuiSortDirection_Ascending);
-				MarkUpdated();
-			}
-			if (IsUpdateDue() && !_remoteFetchPending) {
-				_remoteFuture = std::async(std::launch::async, []() {
-					return RemoteClient::GetProcesses();
-				});
-				_remoteFetchPending = true;
-			}
-		}
-		else if (IsUpdateDue()) {
-			auto empty = _processes.empty();
-			if (empty) {
-				_processes.reserve(1024);
-				_processesEx.reserve(1024);
-			}
-			_pm.EnumProcesses();
-			if (empty) {
-				_processes = _pm.GetProcesses();
-			}
-			else {
-				DoUpdate();
-			}
-			if (_specs)
-				DoSort(_specs->ColumnIndex, _specs->SortDirection == ImGuiSortDirection_Ascending);
-			LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu processes", _processes.size());
-			MarkUpdated();
-		}
+		PollAsyncResults();
+		if (IsUpdateDue()) RefreshNow();
 
 
+		if (auto specs = TableGetSortSpecs(); specs && specs->SpecsCount > 0 && specs->SpecsDirty) {
+			_sortColumn = specs->Specs[0].ColumnIndex;
+			_sortAscending = specs->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
+			DoSort(_sortColumn, _sortAscending);
+			specs->SpecsDirty = false;
+		}
 		auto filter = GetFilterTextLower();
 		std::vector<int> indices;
 		indices.reserve(_processes.size());
@@ -484,12 +500,7 @@ void ProcessesView::BuildTable() {
 			indices.push_back(i);
 		}
 
-		auto specs = TableGetSortSpecs();
-		if (specs && specs->SpecsDirty) {
-			_specs = specs->Specs;
-			DoSort(_specs->ColumnIndex, _specs->SortDirection == ImGuiSortDirection_Ascending);
-			specs->SpecsDirty = false;
-		}
+
 		USES_CONVERSION;
 		ImGuiListClipper clipper;
 
@@ -668,11 +679,11 @@ void ProcessesView::BuildViewMenu() {
 
 void ProcessesView::BuildProcessMenu() {
 	if (BeginMenu("Process")) {
-		if (_selectedProcess && !RemoteClient::IsConnected()) {
+		if (_selectedProcess && !RemoteClient::IsRemoteMode()) {
 			BuildPriorityClassMenu(_selectedProcess.get());
 			Separator();
 		}
-		if (MenuItem("Kill", "Delete", false, _selectedProcess != nullptr && !RemoteClient::IsConnected())) {
+		if (MenuItem("Kill", "Delete", false, _selectedProcess != nullptr && !RemoteClient::IsRemoteMode())) {
 			bool success;
 			if (TryKillProcess(_selectedProcess.get(), success) && !success)
 				_killFailed = true;
@@ -720,7 +731,8 @@ void ProcessesView::BuildPriorityClassMenu(WinSys::ProcessInfo* pi) {
 
 	auto process = Process::OpenById(pi->Id,
 		ProcessAccessMask::QueryLimitedInformation | ProcessAccessMask::SetInformation);
-	bool enabled = process != nullptr;
+	bool enabled = process && MatchesProcessIdentity(process->GetHandle(), pi->CreateTime);
+	if (process && !enabled) return;
 	if (!enabled)
 		process = Process::OpenById(pi->Id, ProcessAccessMask::QueryLimitedInformation);
 
@@ -769,7 +781,7 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 	SetNextWindowSizeConstraints(ImVec2(400, 300), GetIO().DisplaySize);
 	SetNextWindowSize(ImVec2(520, 480), ImGuiCond_Once);
 	if (Begin(props->GetName().c_str(), &props->WindowOpen, ImGuiWindowFlags_None)) {
-		if (RemoteClient::IsConnected()) {
+		if (RemoteClient::IsRemoteMode()) {
 			TextColored(ImVec4(0.0f, 1.0f, 0.5f, 1.0f), "Remote: %s", RemoteClient::GetConnectedAddress());
 			Separator();
 			TextWrapped("Remote process property inspection is not implemented yet.");

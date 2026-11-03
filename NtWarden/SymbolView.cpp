@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <Psapi.h>
 #include "KernelModuleTracker.h"
+#include "DriverHelper.h"
 #pragma comment(lib, "psapi.lib")
 
 namespace {
@@ -107,6 +108,14 @@ void SymbolView::RefreshNow(SymbolScope scope) {
 }
 
 void SymbolView::RefreshModules(SymbolScope scope) {
+	auto target = TargetToken::Capture();
+	std::vector<KERNEL_MODULE_ENTRY> entries;
+	if (target.Remote) {
+		entries = RemoteClient::GetModuleSnapshot();
+		const bool ok = RemoteClient::LastRequestSucceeded();
+		if (!ok || !target.IsCurrent()) return;
+	}
+	++_revision;
 	_activeScope = scope;
 	_selectedModuleIndex = -1;
 	_moduleSymbols.clear();
@@ -116,6 +125,14 @@ void SymbolView::RefreshModules(SymbolScope scope) {
 	_selectedTypeSize = 0;
 
 	_modules.clear();
+	if (target.Remote) {
+		if (scope == SymbolScope::Kernel) for (const auto& entry : entries) {
+			LoadedModuleInfo info; info.Name = Utf8ToWide(entry.Name); info.FullPath = Utf8ToWide(entry.FullPath);
+			info.BaseAddress = entry.ImageBase; info.ImageSize = entry.ImageSize;
+			info.SymbolStatus = L"Remote symbol loading unavailable"; _modules.push_back(std::move(info));
+		}
+		_modulesEnumerated = true; return;
+	}
 	if (scope == SymbolScope::Kernel) {
 	WinSys::KernelModuleTracker tracker;
 	tracker.EnumModules();
@@ -176,18 +193,20 @@ void SymbolView::LoadSymbolsAsync(int moduleIndex) {
 	mod.Loading = true;
 	mod.SymbolStatus = L"Loading...";
 
-	std::thread([this, moduleIndex]() {
-		auto& mod = _modules[moduleIndex];
-
-		bool ok = _symbolHelper->LoadSymbolsForModule(mod);
-		if (ok) {
-			auto symbols = _symbolHelper->EnumerateSymbols(mod);
-			auto types = _symbolHelper->EnumerateTypes(mod);
-			std::lock_guard lock(_mutex);
-			_moduleSymbols[moduleIndex] = std::move(symbols);
-			_moduleTypes[moduleIndex] = std::move(types);
+	if (_loadFuture.valid()) { mod.Loading = false; mod.SymbolStatus = L"Another module is loading"; return; }
+	auto target = TargetToken::Capture();
+	if (target.Remote) { mod.Loading = false; mod.SymbolStatus = L"Remote symbol loading unavailable"; return; }
+	auto helper = _symbolHelper.get();
+	_loadFuture = std::async(std::launch::async, [module = mod, helper, target, revision = _revision, moduleIndex]() mutable {
+		LoadResult result; result.Module = std::move(module); result.Target = target;
+		result.Revision = revision; result.Index = moduleIndex;
+		if (target.IsCurrent() && helper->LoadSymbolsForModule(result.Module)) {
+			result.Symbols = helper->EnumerateSymbols(result.Module);
+			result.Types = helper->EnumerateTypes(result.Module);
 		}
-	}).detach();
+		result.Module.Loading = false;
+		return result;
+	});
 }
 
 bool SymbolView::MatchesFilter(const std::wstring& name) const {
@@ -477,6 +496,7 @@ void SymbolView::BuildSymbolsPane() {
 }
 
 void SymbolView::BuildWindow(SymbolScope scope) {
+	PollAsyncResults();
 	auto version = WideToUtf8(_buildInfo.VersionString());
 	ImGui::Text("Windows Build: %s", version.c_str());
 	if (_symbolHelper && _symbolHelper->IsInitialized()) {
@@ -492,4 +512,20 @@ void SymbolView::BuildWindow(SymbolScope scope) {
 	ImGui::BeginChild("##Content", ImVec2(0, 0), false);
 	BuildSymbolsPane();
 	ImGui::EndChild();
+}
+
+SymbolView::~SymbolView() {
+	if (_loadFuture.valid()) _loadFuture.wait();
+}
+void SymbolView::ResetForTargetChange() {
+	++_revision; _modules.clear(); _moduleSymbols.clear(); _moduleTypes.clear(); _typeMembers.clear();
+	_selectedModuleIndex = -1; _selectedTypeName.clear(); _selectedTypeSize = 0; _modulesEnumerated = false;
+}
+void SymbolView::PollAsyncResults() {
+	if (!_loadFuture.valid() || _loadFuture.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+	auto result = _loadFuture.get();
+	if (!result.Target.IsCurrent() || result.Revision != _revision || result.Index < 0 || result.Index >= static_cast<int>(_modules.size())) return;
+	_modules[result.Index] = std::move(result.Module);
+	_moduleSymbols[result.Index] = std::move(result.Symbols);
+	_moduleTypes[result.Index] = std::move(result.Types);
 }

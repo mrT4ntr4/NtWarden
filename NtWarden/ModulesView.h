@@ -2,6 +2,7 @@
 #include "DriverHelper.h"
 #include "ViewBase.h"
 #include <future>
+#include "TargetToken.h"
 
 struct ImGuiTableSortSpecsColumn;
 class TabManager;
@@ -12,6 +13,7 @@ public:
 	void BuildWindow();
 	void BuildToolBar();
 	void RefreshNow();
+	void ResetForTargetChange();
 
 	void BuildTable();
 
@@ -59,6 +61,8 @@ private:
 		std::string Category;
 		std::string LolDriverId;
 	};
+	std::future<void> _dbRefresh;
+	TargetToken _byovdTarget;
 	std::future<std::vector<ByovdResult>> _byovdFuture;
 	bool _byovdScanning{ false };
 	bool _byovdScanned{ false };

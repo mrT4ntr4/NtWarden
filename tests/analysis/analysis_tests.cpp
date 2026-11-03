@@ -177,6 +177,17 @@ static void FutureChecks() {
     hooks._scanFuture.wait(); hooks.PollAsyncResults();
     Check(lastOpenedPid == 43 && !hooks.HasPendingAsync() && !hooks._complete && hooks._scanStatus.find("Failed to open") != std::string::npos,
         "queued newest target completes with honest unavailable status");
+    security._refreshRequested = true;
+    security._userHooksView._refreshRequested = true;
+    security.SetTargetPid(0);
+    Check(!security._refreshRequested && !security._userHooksView._refreshRequested,
+        "cleared analysis target cancels queued scans before hidden retirement");
+    security.RefreshNow();
+    Check(!security.HasPendingAsync() && !security._refreshRequested,
+        "explicit refresh of cleared analysis target launches no work");
+    hooks._refreshRequested = true;
+    hooks.SetTargetPid(0);
+    Check(!hooks._refreshRequested, "cleared hooks target cancels queued scans");
 }
 int main() {
     try {

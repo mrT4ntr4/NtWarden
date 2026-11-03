@@ -9,6 +9,7 @@
 #include "WindowProperties.h"
 #include <d3d11_1.h>
 #include <future>
+#include "TargetToken.h"
 #include "WinSysProtocol.h"
 
 struct ImGuiTableSortSpecsColumn;
@@ -19,6 +20,8 @@ public:
 	ProcessesView();
 	void BuildWindow();
 	void RefreshNow();
+	void PollAsyncResults();
+	void ResetForTargetChange();
 
 private:
 	struct ProcessSecurityWindow : WindowProperties {
@@ -33,7 +36,7 @@ private:
 	void DoSort(int col, bool asc);
 	ProcessInfoEx& GetProcessInfoEx(WinSys::ProcessInfo* pi) const;
 	void DoUpdate();
-	bool KillProcess(uint32_t id);
+	bool KillProcess(WinSys::ProcessInfo* pi);
 	bool TryKillProcess(WinSys::ProcessInfo* pi, bool& success);
 
 	void BuildTable();
@@ -60,11 +63,14 @@ private:
 	mutable std::unordered_map<WinSys::ProcessOrThreadKey, ProcessInfoEx> _processesEx;
 	std::unordered_map<WinSys::ProcessOrThreadKey, std::shared_ptr<ProcessProperties>> _processProperties;
 	std::unordered_map<WinSys::ProcessOrThreadKey, std::shared_ptr<ProcessSecurityWindow>> _processSecurityWindows;
-	const ImGuiTableColumnSortSpecs* _specs = nullptr;
+	std::vector<std::shared_ptr<ProcessProperties>> _retiredProperties;
+	std::vector<std::shared_ptr<ProcessSecurityWindow>> _retiredSecurityWindows;
+	int _sortColumn = -1;
+	bool _sortAscending = true;
 	std::shared_ptr <WinSys::ProcessInfo> _selectedProcess;
 	bool _modalOpen : 1 = false, _killFailed : 1 = false;
 
 	// Async remote fetch
-	std::future<std::vector<ProcessInfoNet>> _remoteFuture;
+	std::future<TargetResult<std::vector<ProcessInfoNet>>> _remoteFuture;
 	bool _remoteFetchPending = false;
 };

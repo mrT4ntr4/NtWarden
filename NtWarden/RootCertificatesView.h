@@ -16,6 +16,7 @@ public:
 	RootCertificatesView();
 
 	void BuildWindow();
+	void ResetForTargetChange();
 	void RefreshNow();
 
 private:

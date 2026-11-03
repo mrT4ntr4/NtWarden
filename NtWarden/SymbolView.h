@@ -6,7 +6,8 @@
 #include <memory>
 #include <vector>
 #include <unordered_map>
-#include <thread>
+#include <future>
+#include "TargetToken.h"
 #include <mutex>
 
 enum class SymbolScope {
@@ -17,6 +18,9 @@ enum class SymbolScope {
 class SymbolView {
 public:
 	SymbolView();
+	~SymbolView();
+	void PollAsyncResults();
+	void ResetForTargetChange();
 	void BuildWindow(SymbolScope scope);
 	void RefreshNow(SymbolScope scope);
 
@@ -49,5 +53,14 @@ private:
 	char _filter[128]{};
 	char _memberFilter[128]{};
 
+	struct LoadResult {
+		LoadedModuleInfo Module;
+		std::vector<SymbolEntry> Symbols, Types;
+		TargetToken Target;
+		uint64_t Revision{};
+		int Index{};
+	};
+	uint64_t _revision{};
+	std::future<LoadResult> _loadFuture;
 	std::mutex _mutex;
 };

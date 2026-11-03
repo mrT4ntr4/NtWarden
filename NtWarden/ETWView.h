@@ -8,6 +8,7 @@ class ETWView : public ViewBase {
 public:
 	ETWView();
 	void BuildWindow();
+	void ResetForTargetChange();
 	void BuildToolBar();
 	void RefreshNow();
 

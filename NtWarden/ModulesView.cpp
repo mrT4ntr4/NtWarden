@@ -34,41 +34,19 @@ void ModulesView::RefreshNow() {
 }
 
 void ModulesView::RefreshModules() {
-	unsigned long count = 0;
-	_modules.clear();
-
-	bool remote = RemoteClient::IsConnected();
-	bool snapshotOk = remote ? RemoteClient::CreateModuleSnapshot(count) : DriverHelper::CreateModuleSnapshot(count);
-	if (!snapshotOk)
-		return;
-
-	_modules.reserve(count);
-	constexpr unsigned long pageSize = 64;
-	std::vector<KERNEL_MODULE_ENTRY> page(pageSize);
-	for (unsigned long start = 0; start < count; start += pageSize) {
-		unsigned long returned = 0;
-		auto requestCount = (std::min)(pageSize, count - start);
-		bool pageOk = remote
-			? RemoteClient::QueryModulePage(start, requestCount, page.data(), returned)
-			: DriverHelper::QueryModulePage(start, requestCount, page.data(), returned);
-		if (!pageOk)
-			break;
-
-		for (unsigned long i = 0; i < returned; i++) {
-			auto row = std::make_shared<ModuleRow>();
-			row->Name = page[i].Name;
-			row->FullPath = page[i].FullPath;
-			row->ImageBase = page[i].ImageBase;
-			row->ImageSize = page[i].ImageSize;
-			row->LoadOrderIndex = page[i].LoadOrderIndex;
-			_modules.push_back(std::move(row));
-		}
+	const auto target = TargetToken::Capture();
+	bool ok = false;
+	auto entries = target.Remote ? RemoteClient::GetModuleSnapshot() : DriverHelper::GetModuleSnapshot(&ok);
+	if (target.Remote) ok = RemoteClient::LastRequestSucceeded();
+	if (!ok || !target.IsCurrent()) return;
+	_modules.clear(); _selectedModule.reset();
+	for (auto& entry : entries) {
+		auto row = std::make_shared<ModuleRow>();
+		row->Name = entry.Name; row->FullPath = entry.FullPath;
+		row->ImageBase = entry.ImageBase; row->ImageSize = entry.ImageSize;
+		row->LoadOrderIndex = entry.LoadOrderIndex;
+		_modules.push_back(std::move(row));
 	}
-
-	if (remote)
-		RemoteClient::ReleaseModuleSnapshot();
-	else
-		DriverHelper::ReleaseModuleSnapshot();
 
 	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu kernel modules", _modules.size());
 }
@@ -112,7 +90,8 @@ void ModulesView::BuildToolBar()
 
 	SameLine();
 	if (Button("Update LOLDrivers DB")) {
-		std::thread([] { LolDriversDb::Refresh(); }).detach();
+		if (!_dbRefresh.valid() || _dbRefresh.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
+			_dbRefresh = std::async(std::launch::async, [] { LolDriversDb::Refresh(); });
 	LoggerView::AddLog(LoggerView::UserModeLog, "LOLDrivers: Refreshing database from loldrivers.io...");
 	}
 
@@ -129,7 +108,8 @@ void ModulesView::BuildToolBar()
 		TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "DB failed");
 		SameLine();
 		if (SmallButton("Retry")) {
-			std::thread([] { LolDriversDb::Refresh(); }).detach();
+			if (!_dbRefresh.valid() || _dbRefresh.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
+			_dbRefresh = std::async(std::launch::async, [] { LolDriversDb::Refresh(); });
 		}
 	}
 
@@ -275,6 +255,7 @@ void ModulesView::RunByovdScan() {
 	if (_modules.empty()) return;
 
 	_byovdScanning = true;
+	_byovdTarget = TargetToken::Capture();
 
 	// Capture module names/paths for the async task
 	struct ModuleInfo { std::string Name; std::string FullPath; };
@@ -283,7 +264,7 @@ void ModulesView::RunByovdScan() {
 	for (auto& m : _modules)
 		moduleList.push_back({ m->Name, m->FullPath });
 
-	_byovdFuture = std::async(std::launch::async, [moduleList = std::move(moduleList)]() -> std::vector<ByovdResult> {
+	_byovdFuture = std::async(std::launch::async, [moduleList = std::move(moduleList), target = _byovdTarget]() -> std::vector<ByovdResult> {
 		std::vector<ByovdResult> results;
 
 		// Load LOLDrivers database
@@ -306,12 +287,12 @@ void ModulesView::RunByovdScan() {
 			r.Name = mod.Name;
 
 			auto wPath = NormalizeKernelPath(mod.FullPath);
-			r.Hash = ComputeSha256(wPath);
+			if (!target.Remote && target.IsCurrent()) r.Hash = ComputeSha256(wPath);
 
 			if (dbLoaded) {
 				// Primary: SHA256 hash match
 				if (!r.Hash.empty()) {
-					auto* info = LolDriversDb::LookupByHash(r.Hash);
+					auto info = LolDriversDb::LookupByHash(r.Hash);
 					if (info) {
 						r.IsKnownVulnerable = true;
 						r.HashMatch = true;
@@ -328,7 +309,7 @@ void ModulesView::RunByovdScan() {
 
 				// Secondary: filename match
 				if (!r.IsKnownVulnerable) {
-					auto* info = LolDriversDb::LookupByName(mod.Name);
+					auto info = LolDriversDb::LookupByName(mod.Name);
 					if (info) {
 						r.IsKnownVulnerable = true;
 						r.HashMatch = false;
@@ -356,6 +337,7 @@ void ModulesView::PollByovdResult() {
 		_byovdFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
 		auto results = _byovdFuture.get();
 		_byovdScanning = false;
+		if (!_byovdTarget.IsCurrent()) return;
 		_byovdScanned = true;
 
 		// Enrich existing modules with BYOVD data by matching on name
@@ -499,7 +481,7 @@ void ModulesView::BuildTable()
 				::StringCchPrintfA(buffer, sizeof(buffer), "##%d", i);
 
 				if (IsItemClicked()) {
-					LoggerView::AddLog(LoggerView::UserModeLog, str);
+					LoggerView::AddLog(LoggerView::UserModeLog, "%s", str.GetString());
 					_selectedModule = s;
 				}
 
@@ -584,3 +566,5 @@ void ModulesView::BuildTable()
 		ImGui::EndTable();
 	}
 }
+
+void ModulesView::ResetForTargetChange() { _modules.clear(); _selectedModule.reset(); _byovdScanned = false; }

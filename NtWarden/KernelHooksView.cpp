@@ -12,26 +12,19 @@
 namespace {
 	struct NtServiceEntry {
 		unsigned long Id;
-		const char* Name;
+		std::string Name;
 	};
 
-	// Storage for remote function names (must outlive NtServiceEntry pointers)
-	static std::vector<std::string> s_remoteNames;
-
-	std::vector<NtServiceEntry> EnumNtServices() {
+	std::vector<NtServiceEntry> EnumNtServices(bool remoteMode, bool& ok) {
 		std::vector<NtServiceEntry> items;
 
-		if (RemoteClient::IsConnected()) {
+		if (remoteMode) {
 			auto remote = RemoteClient::GetNtdllFunctions();
-			s_remoteNames.clear();
-			s_remoteNames.reserve(remote.size());
-			for (const auto& fn : remote)
-				s_remoteNames.push_back(fn.Name);
-			for (size_t i = 0; i < remote.size(); i++)
-				items.push_back({ remote[i].ServiceId, s_remoteNames[i].c_str() });
-			std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.Id < b.Id; });
+			ok = RemoteClient::LastRequestSucceeded();
+			for (const auto& fn : remote) items.push_back({ fn.ServiceId, fn.Name });
 			return items;
 		}
+		ok = true;
 
 		auto ntdll = ::GetModuleHandleW(L"ntdll.dll");
 		if (!ntdll)
@@ -82,39 +75,22 @@ namespace {
 	}
 }
 
-KernelHooksView::ScanResult KernelHooksView::RefreshAsync() {
-	ScanResult result;
+TargetResult<KernelHooksView::ScanResult> KernelHooksView::RefreshAsync(TargetToken target) {
+	TargetResult<ScanResult> query{ target };
+	auto& result = query.Value;
+	if (!target.IsCurrent()) return query;
 
-	bool remote = RemoteClient::IsConnected();
-	auto services = EnumNtServices();
+	bool remote = target.Remote;
+	bool ok = false;
+	auto services = EnumNtServices(remote, ok);
+	if (!ok || !target.IsCurrent()) return query;
 	auto table = remote ? RemoteClient::GetSSDT() : DriverHelper::GetSSDT();
+	if (!table || (remote && !RemoteClient::LastRequestSucceeded()) || !target.IsCurrent()) return query;
 
-	unsigned long moduleCount = 0;
-	bool snapshotOk = remote ? RemoteClient::CreateModuleSnapshot(moduleCount) : DriverHelper::CreateModuleSnapshot(moduleCount);
-	if (!snapshotOk) {
-		LoggerView::AddLog(LoggerView::UserModeLog, "Kernel Hooks: failed to create module snapshot");
-		return result;
-	}
-
-	std::vector<KERNEL_MODULE_ENTRY> modules;
-	modules.reserve(moduleCount);
-	constexpr unsigned long pageSize = 64;
-	std::vector<KERNEL_MODULE_ENTRY> page(pageSize);
-	for (unsigned long start = 0; start < moduleCount; start += pageSize) {
-		unsigned long returned = 0;
-		auto requestCount = (std::min)(pageSize, moduleCount - start);
-		bool pageOk = remote
-			? RemoteClient::QueryModulePage(start, requestCount, page.data(), returned)
-			: DriverHelper::QueryModulePage(start, requestCount, page.data(), returned);
-		if (!pageOk)
-			break;
-		for (unsigned long i = 0; i < returned; i++)
-			modules.push_back(page[i]);
-	}
-	if (remote)
-		RemoteClient::ReleaseModuleSnapshot();
-	else
-		DriverHelper::ReleaseModuleSnapshot();
+	bool snapshotOk = false;
+	auto modules = remote ? RemoteClient::GetModuleSnapshot() : DriverHelper::GetModuleSnapshot(&snapshotOk);
+	if (remote) snapshotOk = RemoteClient::LastRequestSucceeded();
+	if (!snapshotOk || !target.IsCurrent()) return query;
 
 	for (const auto& svc : services) {
 		if (svc.Id >= 500)
@@ -154,7 +130,8 @@ KernelHooksView::ScanResult KernelHooksView::RefreshAsync() {
 	}
 
 	LoggerView::AddLog(LoggerView::UserModeLog, "Kernel Hooks: analyzed %zu SSDT entries, suspicious=%d", result.entries.size(), result.suspiciousCount);
-	return result;
+	query.Succeeded = true;
+	return query;
 }
 
 void KernelHooksView::Refresh() {
@@ -162,18 +139,20 @@ void KernelHooksView::Refresh() {
 		return;
 	_loading = true;
 	LoggerView::AddLog(LoggerView::UserModeLog, "Kernel Hooks: Starting async SSDT analysis...");
-	_scanFuture = std::async(std::launch::async, RefreshAsync);
+	_scanFuture = std::async(std::launch::async, RefreshAsync, TargetToken::Capture());
 }
 
-void KernelHooksView::BuildWindow() {
+void KernelHooksView::PollAsyncResults() {
 	// Poll async scan
 	if (_loading && _scanFuture.valid() &&
 		_scanFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
 		try {
 			auto result = _scanFuture.get();
-			_entries = std::move(result.entries);
-			_suspiciousCount = result.suspiciousCount;
+			if (result.CanPublish()) {
+			_entries = std::move(result.Value.entries);
+			_suspiciousCount = result.Value.suspiciousCount;
 			_loaded = true;
+			} else _loadFailed = result.Target.IsCurrent();
 		}
 		catch (...) {
 			_loadFailed = true;
@@ -182,6 +161,10 @@ void KernelHooksView::BuildWindow() {
 		_loading = false;
 	}
 
+}
+
+void KernelHooksView::BuildWindow() {
+	PollAsyncResults();
 	if (!_loaded && !_loading && !_loadFailed)
 		Refresh();
 
@@ -240,3 +223,5 @@ void KernelHooksView::RefreshNow() {
 	_loadFailed = false;
 	Refresh();
 }
+
+void KernelHooksView::ResetForTargetChange() { _entries.clear(); _suspiciousCount = 0; _loaded = _loadFailed = false; }

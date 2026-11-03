@@ -105,6 +105,7 @@ const cs_mode mode = is64 ? CS_MODE_64 : CS_MODE_32;
 UserHooksView::UserHooksView() : ViewBase(0) {}
 
 void UserHooksView::SetTargetPid(DWORD pid) {
+    if (pid == 0) _refreshRequested = false;
     if (_targetPid == pid) return;
     ++_generation;
     _hooks.clear(); _selectedHook.reset(); _disasmHook.reset();

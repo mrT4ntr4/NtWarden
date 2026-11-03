@@ -5,6 +5,7 @@
 #include "RemoteClient.h"
 #include "LoggerView.h"
 #include "Utils.h"
+#include "TargetToken.h"
 #include <cctype>
 
 using namespace ImGui;
@@ -63,8 +64,17 @@ void MemoryView::ResetReadState() {
 	_hasReadResult = false;
 }
 
+void MemoryView::ResetForTargetChange() {
+	ResetReadState();
+	_hasReadRequest = false;
+	_addressText[0] = _writeHex[0] = 0;
+	_status.clear();
+}
+
 bool MemoryView::ReadMemory() {
+	const auto target = TargetToken::Capture();
 	MEMORY_READ_REQUEST request{};
+	MEMORY_READ_RESULT result{};
 	unsigned long long address;
 
 	if (!ParseHexU64(_addressText, address)) {
@@ -80,17 +90,19 @@ bool MemoryView::ReadMemory() {
 		return false;
 	}
 
-	if (RemoteClient::IsConnected()) {
-		if (!RemoteClient::MemoryRead(request, _readResult)) {
+	if (target.Remote) {
+		if (!RemoteClient::MemoryRead(request, result)) {
 			_status = "Remote memory read failed.";
 			return false;
 		}
 	}
-	else if (!DriverHelper::MemoryRead(request, _readResult)) {
+	else if (!target.IsCurrent() || !DriverHelper::MemoryRead(request, result)) {
 		_status = Utils::WideToUtf8(DriverHelper::GetLastErrorText());
 		return false;
 	}
 
+	if (!target.IsCurrent()) return false;
+	_readResult = result;
 	_hasReadRequest = true;
 	_hasReadResult = true;
 	_status = "Read completed.";
@@ -100,6 +112,7 @@ bool MemoryView::ReadMemory() {
 }
 
 bool MemoryView::WriteMemory() {
+	const auto target = TargetToken::Capture();
 	MEMORY_WRITE_REQUEST request{};
 	MEMORY_WRITE_RESULT result{};
 	unsigned long long address;
@@ -124,13 +137,13 @@ bool MemoryView::WriteMemory() {
 	if (!bytes.empty())
 		memcpy(request.Data, bytes.data(), bytes.size());
 
-	if (RemoteClient::IsConnected()) {
-		if (!RemoteClient::MemoryWrite(request, result)) {
+	if (target.Remote) {
+		if (!RemoteClient::MemoryWrite(request, result, target.Generation)) {
 			_status = "Remote memory write failed.";
 			return false;
 		}
 	}
-	else if (!DriverHelper::MemoryWrite(request, result)) {
+	else if (!target.IsCurrent() || !DriverHelper::MemoryWrite(request, result)) {
 		_status = Utils::WideToUtf8(DriverHelper::GetLastErrorText());
 		return false;
 	}

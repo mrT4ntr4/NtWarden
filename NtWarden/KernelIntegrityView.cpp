@@ -3,6 +3,7 @@
 #include "KernelIntegrityView.h"
 #include "LoggerView.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include <winternl.h>
 
 #pragma comment(lib, "Ntdll.lib")
@@ -23,10 +24,13 @@ void KernelIntegrityView::RefreshNow() { _scanned = false; ScanKernelIntegrity()
 void KernelIntegrityView::BuildWindow() { BuildKernelIntegrityTable(); }
 
 void KernelIntegrityView::ScanKernelIntegrity() {
-	_kernelIntegrity.clear();
+	auto target = TargetToken::Capture();
 
-	if (RemoteClient::IsConnected()) {
+	if (target.Remote) {
 		auto entries = RemoteClient::GetKernelIntegrity();
+		const bool ok = RemoteClient::LastRequestSucceeded();
+		if (!ok || !target.IsCurrent()) return;
+		_kernelIntegrity.clear();
 		for (auto& e : entries) {
 			KernelIntegrityEntry entry;
 			entry.FunctionName = e.FunctionName;
@@ -39,6 +43,8 @@ void KernelIntegrityView::ScanKernelIntegrity() {
 	LoggerView::AddLog(LoggerView::UserModeLog, "Kernel integrity (remote): %zu functions received", _kernelIntegrity.size());
 		return;
 	}
+
+	_kernelIntegrity.clear();
 
 	auto NtQSI = GetNtQSI();
 	if (!NtQSI) return;
@@ -160,3 +166,5 @@ void KernelIntegrityView::BuildKernelIntegrityTable() {
 		EndTable();
 	}
 }
+
+void KernelIntegrityView::ResetForTargetChange() { _kernelIntegrity.clear(); _scanned = false; }

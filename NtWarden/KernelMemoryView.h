@@ -6,6 +6,7 @@ class KernelMemoryView : public ViewBase {
 public:
 	KernelMemoryView();
 	void BuildWindow();
+	void ResetForTargetChange();
 	void Refresh();
 
 	struct BigPoolRow {

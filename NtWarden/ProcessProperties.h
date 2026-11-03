@@ -6,6 +6,7 @@
 #include <vector>
 #include <string>
 #include <future>
+#include "TargetToken.h"
 
 class ProcessProperties : public WindowProperties {
 public:
@@ -32,6 +33,7 @@ public:
 
 	ProcessProperties(std::string name, std::shared_ptr<WinSys::ProcessInfo> pi);
 	WinSys::ProcessInfo* GetProcess() const;
+	void ResetForTargetChange();
 	void SetProcess(std::shared_ptr<WinSys::ProcessInfo> pi);
 	void RefreshMemoryRegions();
 	void ForceRefreshMemoryRegions();
@@ -45,9 +47,11 @@ public:
 	bool IsHandleRefreshPending() const;
 
 private:
-	static std::vector<HandleEntry> EnumHandlesAsync(uint32_t pid);
+	static std::vector<HandleEntry> EnumHandlesAsync(uint32_t pid, int64_t createTime);
 	static void ClassifyHandleSecurity(HandleEntry& he);
 
+	TargetToken _target{ TargetToken::Capture() };
+	bool _valid{ true };
 	std::shared_ptr<WinSys::ProcessInfo> _pi;
 	std::unique_ptr<WinSys::ProcessVMTracker> _vmTracker;
 	std::vector<std::shared_ptr<WinSys::MemoryRegionItem>> _emptyRegions;

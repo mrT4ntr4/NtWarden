@@ -116,6 +116,7 @@ ProcessSecurityView::ProcessSecurityView() : ViewBase(0) {
 }
 
 void ProcessSecurityView::SetTargetPid(DWORD pid) {
+    if (pid == 0) _refreshRequested = false;
     if (_targetPid == pid) return;
     ++_generation;
     _unbackedMem.clear(); _hollowing = {}; _stompedSections.clear(); _directSyscalls.clear();
@@ -127,6 +128,7 @@ void ProcessSecurityView::SetTargetPid(DWORD pid) {
 }
 
 void ProcessSecurityView::RefreshNow() {
+    if (_targetPid == 0) { _refreshRequested = false; return; }
     if (HasPendingAsync()) { _refreshRequested = true; return; }
     _refreshRequested = false;
     _scanStatus.clear();

@@ -6,6 +6,7 @@ class RegistryView : public ViewBase {
 public:
 	RegistryView();
 	void BuildWindow();
+	void ResetForTargetChange();
 	void Refresh();
 
 private:

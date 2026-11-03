@@ -2,6 +2,7 @@
 #include "imgui.h"
 #include "CiPolicyView.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include "LoggerView.h"
 #include <winternl.h>
 
@@ -21,13 +22,14 @@ void CiPolicyView::RefreshNow() { ScanCiPolicy(); MarkUpdated(); }
 void CiPolicyView::BuildWindow() { BuildCiPolicyPanel(); }
 
 void CiPolicyView::ScanCiPolicy() {
-	_ciPolicy = {};
+	auto target = TargetToken::Capture();
 
 	uint32_t ciOptions = 0;
 	bool ok = false;
 
-	if (RemoteClient::IsConnected()) {
+	if (target.Remote) {
 		ok = RemoteClient::GetCiPolicy(ciOptions);
+		if (!ok || !target.IsCurrent()) return;
 	}
 	else {
 		auto NtQSI = GetNtQSI();
@@ -112,3 +114,5 @@ void CiPolicyView::BuildCiPolicyPanel() {
 		EndTable();
 	}
 }
+
+void CiPolicyView::ResetForTargetChange() { _ciPolicy = {}; }

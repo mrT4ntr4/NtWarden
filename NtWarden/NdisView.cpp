@@ -2,6 +2,7 @@
 #include "imgui.h"
 #include "NdisView.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include "LoggerView.h"
 #include <iphlpapi.h>
 #include <iptypes.h>
@@ -42,10 +43,12 @@ void NdisView::BuildWindow() {
 }
 
 void NdisView::Refresh() {
-	_adapters.clear();
-
-	if (RemoteClient::IsConnected()) {
+	auto target = TargetToken::Capture();
+	if (target.Remote) {
 		auto remote = RemoteClient::GetAdapters();
+		const bool ok = RemoteClient::LastRequestSucceeded();
+		if (!ok || !target.IsCurrent()) return;
+		_adapters.clear();
 		for (const auto& a : remote) {
 			AdapterInfo info;
 			info.FriendlyName = ToWide(a.Name);
@@ -62,6 +65,7 @@ void NdisView::Refresh() {
 		return;
 	}
 
+	_adapters.clear();
 	ULONG size = sizeof(IP_ADAPTER_INFO);
 	std::vector<BYTE> buffer(size);
 	auto adapters = reinterpret_cast<PIP_ADAPTER_INFO>(buffer.data());
@@ -166,3 +170,5 @@ PCWSTR NdisView::IfTypeToString(ULONG type) {
 	default: return L"Other";
 	}
 }
+
+void NdisView::ResetForTargetChange() { _adapters.clear(); }

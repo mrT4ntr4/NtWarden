@@ -17,6 +17,7 @@ namespace Callbacks {
 
 	void RenderCallbackTables();
 	void Refresh();
+	void ResetForTargetChange();
 
 	// Callback integrity analysis
 	struct IntegrityEntry {

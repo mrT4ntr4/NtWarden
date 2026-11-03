@@ -2,6 +2,7 @@
 #include "ObjectManagerView.h"
 
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include "LoggerView.h"
 #include "Utils.h"
 #include "imgui_internal.h"
@@ -121,10 +122,12 @@ namespace {
 		return std::wstring(path.substr(0, pos));
 	}
 
-	std::vector<ObjectManagerView::ObjectEntry> EnumDirectoryEntriesRemote(std::wstring_view path) {
+	std::vector<ObjectManagerView::ObjectEntry> EnumDirectoryEntriesRemote(std::wstring_view path, const TargetToken& target, bool& succeeded) {
 		std::vector<ObjectManagerView::ObjectEntry> entries;
 		auto narrow = WideToUtf8(path);
 		auto remote = RemoteClient::GetObjDirectory(narrow);
+		succeeded = RemoteClient::LastRequestSucceeded() && target.IsCurrent();
+		if (!succeeded) return entries;
 		for (const auto& r : remote) {
 			ObjectManagerView::ObjectEntry entry;
 			int chars;
@@ -151,9 +154,9 @@ namespace {
 		return entries;
 	}
 
-	std::vector<ObjectManagerView::ObjectEntry> EnumDirectoryEntries(std::wstring_view path) {
-		if (RemoteClient::IsConnected())
-			return EnumDirectoryEntriesRemote(path);
+	std::vector<ObjectManagerView::ObjectEntry> EnumDirectoryEntries(std::wstring_view path, const TargetToken& target, bool& succeeded) {
+		if (target.Remote)
+			return EnumDirectoryEntriesRemote(path, target, succeeded);
 
 		std::vector<ObjectManagerView::ObjectEntry> entries;
 
@@ -220,16 +223,18 @@ namespace {
 		return entries;
 	}
 
-	std::unique_ptr<ObjectManagerView::DirectoryNode> BuildDirectoryTree(std::wstring_view path, std::wstring_view name) {
+	std::unique_ptr<ObjectManagerView::DirectoryNode> BuildDirectoryTree(std::wstring_view path, std::wstring_view name, const TargetToken& target, bool& succeeded) {
 		auto node = std::make_unique<ObjectManagerView::DirectoryNode>();
 		node->Name = name;
 		node->FullPath = path;
-		node->Objects = EnumDirectoryEntries(path);
+		if (!succeeded || !target.IsCurrent()) { succeeded = false; return node; }
+		node->Objects = EnumDirectoryEntries(path, target, succeeded);
 
 		for (const auto& entry : node->Objects) {
 			if (!entry.IsDirectory)
 				continue;
-			node->Children.push_back(BuildDirectoryTree(entry.FullPath, entry.Name));
+			node->Children.push_back(BuildDirectoryTree(entry.FullPath, entry.Name, target, succeeded));
+			if (!succeeded) break;
 		}
 		return node;
 	}
@@ -420,7 +425,12 @@ ObjectManagerView::ObjectManagerView() : ViewBase(8000) {
 }
 
 void ObjectManagerView::Refresh() {
-	_root = BuildDirectoryTree(L"\\", L"\\");
+	auto target = TargetToken::Capture();
+	bool succeeded = true;
+	auto root = BuildDirectoryTree(L"\\", L"\\", target, succeeded);
+	if (!succeeded || !target.IsCurrent()) return;
+	_selectedDirectory = nullptr;
+	_root = std::move(root);
 	RebuildFlatCache();
 	SelectDirectoryByPath(_selectedDirectoryPath.empty() ? std::wstring(L"\\") : _selectedDirectoryPath);
 	if (_selectedDirectory == nullptr && _root)
@@ -691,3 +701,5 @@ bool ObjectManagerView::JumpToTarget() {
 	}
 	return false;
 }
+
+void ObjectManagerView::ResetForTargetChange() { _selectedDirectory = nullptr; _root.reset(); _flatObjects.clear(); _selectedDirectoryPath = L"\\"; _selectedObjectPath.clear(); }
