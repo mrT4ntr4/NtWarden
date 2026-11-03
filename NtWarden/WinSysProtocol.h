@@ -4,6 +4,8 @@
 
 #define WINSYS_DEFAULT_PORT     50002
 #define WINSYS_PROTOCOL_VERSION_NET 0x0002
+#define WINSYS_MAX_RESPONSE_BYTES (64u * 1024u * 1024u)
+#define WINSYS_MAX_REQUEST_BYTES 8192u
 
 // Message types: requests 0x1xx, responses 0x2xx
 #define MSG_REQ_PING                0x100
@@ -260,7 +262,7 @@ typedef struct {
 typedef struct {
 	uint32_t Type;
 	uint32_t IsDefault;
-	uint32_t DataSize;      // actual size of raw data in Data[]
+	uint32_t DataSize;      // copied raw bytes in Data[]; capacity-sized values may be truncated; no string terminator guaranteed
 	char Name[260];
 	uint8_t Data[2048];     // raw registry value bytes (client formats for display)
 } RegistryValueNet;
