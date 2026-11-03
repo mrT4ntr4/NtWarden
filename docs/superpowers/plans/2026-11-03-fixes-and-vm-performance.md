@@ -32,7 +32,7 @@
 
 **Files:** `KWinSys/*.c/.h` as required; both `NtWarden/DriverHelper.*` and `WinSysServer/DriverHelper.*`; `tests/driver/` and `tests/install/`.
 
-**Interfaces:** Preserve public IOCTL layouts. Produce `static std::vector<KERNEL_MODULE_ENTRY> DriverHelper::GetModuleSnapshot()` in both helpers; keep legacy methods compatible. Snapshot helper serializes its complete transaction.
+**Interfaces:** Preserve public IOCTL layouts. Produce `static std::vector<KERNEL_MODULE_ENTRY> DriverHelper::GetModuleSnapshot()` in both helpers; keep legacy methods compatible. Snapshot helper serializes its complete transaction. Driver snapshot storage belongs to the open device handle so GUI/server processes cannot replace one another's data.
 
 - [ ] Add/run failing focused behavioral checks for aggregate callback capacity (199/200/201), shared-buffer cursor/query preservation, signed SSDT offsets, poisoned optional output fields, and failed-copy destination preservation. Prefer including real C handlers with narrowly scoped kernel API shims where practical.
 - [ ] Fix aggregate bounds, copied buffered requests, output lengths/initialization, snapshot locking/publication/unload cleanup, signed offsets, and legacy module response format. Avoid repeated module enumeration per callback.
@@ -55,9 +55,9 @@
 
 **Files:** `NtWarden/RemoteClient.*`, `NtWarden/WinSysProtocol.h`, `WinSysServer/ServerHandler.*`, `WinSysServer/WinSysServer.cpp`; `tests/remote/`.
 
-**Interfaces:** Add `static bool IsRemoteMode()`, `static uint64_t GetSessionGeneration()`, and optional `uint64_t expectedGeneration = 0` on `SendEprocessOffsets` and `MemoryWrite`. Retain address caller compatibility. Add `static std::vector<KERNEL_MODULE_ENTRY> GetModuleSnapshot()` with one complete serialized transaction.
+**Interfaces:** Add `static bool IsRemoteMode()`, `static uint64_t GetSessionGeneration()`, thread-local `static bool LastRequestSucceeded()`, and optional `uint64_t expectedGeneration = 0` on `SendEprocessOffsets` and `MemoryWrite`. Retain address caller compatibility. Add `static std::vector<KERNEL_MODULE_ENTRY> GetModuleSnapshot()` with one complete serialized transaction. Every public query resets outcome at entry and marks success only after complete validated response, including an empty successful array.
 
-- [ ] Write/run failing loopback stub-server checks for silent/slow partial peers, wrong version/type/size, unterminated strings, prompt disconnect, and old-request/reconnect isolation.
+- [ ] Write/run failing loopback stub-server checks for silent/slow partial peers, wrong version/type/size, unterminated strings, prompt disconnect, old-request/reconnect isolation, and empty-success versus failed-query distinction.
 - [ ] Implement stable session/socket lifetime, total 5-second default deadlines, synchronized health/target state, and cancellation outside a blocked request lock.
 - [ ] Validate framing and bounded fields; retain remote intent after failure; reject captured-generation side effects when stale.
 - [ ] Keep serial server but bound idle/header/body/send waits. Fix bounded registry-value handling and object-directory continuation. Preserve existing auth-free capabilities.
@@ -82,7 +82,7 @@
 **Interfaces:** Consume Task 3 target/generation/snapshot APIs and Task 4 polling. Add `void ResetForTargetChange()` per view only where persistent target data exists; avoid an unnecessary universal view framework. Keep `TabManager`/`PerformanceView` integration requirements in report for Task 6.
 
 - [ ] Write/run failing checks for remote failure keeping remote routing, stale-result rejection, selection reset, closed-window polling, owned LOLDrivers lookup results, and task shutdown.
-- [ ] Migrate target routing away from connection health. Capture target/generation when starting asynchronous work; guard delayed EPROCESS writes before sending.
+- [ ] Migrate target routing away from connection health. Capture target/generation and LastRequestSucceeded immediately alongside asynchronous results; guard delayed EPROCESS writes before sending and preserve cached snapshots on failed queries.
 - [ ] Clear process/memory/registry/object selections and cached data on target change. Validate process creation identity before destructive PID actions.
 - [ ] Adopt complete module snapshot helpers. Repair process column sorting and return colors by value.
 - [ ] Replace detached symbol tasks with owned jobs, serialize DbgHelp across helpers, and return owned LOLDrivers results. Preserve normal user capabilities.
