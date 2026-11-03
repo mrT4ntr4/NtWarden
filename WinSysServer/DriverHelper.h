@@ -20,6 +20,7 @@ struct DriverHelper abstract final {
 	static std::vector<KERNEL_PROCESS_ENTRY> GetProcessObjects();
 	static bool SendEprocessOffsets(const EPROCESS_OFFSETS& offsets);
 	static bool CrossCheckProcesses(std::vector<BYTE>& outBuffer, DWORD& outBytes);
+	static std::vector<KERNEL_MODULE_ENTRY> GetModuleSnapshot(bool* succeeded = nullptr);
 	static bool CreateModuleSnapshot(unsigned long& count);
 	static bool QueryModulePage(unsigned long startIndex, unsigned long count, KERNEL_MODULE_ENTRY* entries, unsigned long& returnedCount);
 	static bool ReleaseModuleSnapshot();

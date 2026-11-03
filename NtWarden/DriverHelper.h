@@ -26,6 +26,7 @@ struct DriverHelper abstract final {
 		std::vector<CROSS_CHECK_PROCESS_ENTRY> entries;
 	};
 	static CrossCheckResult CrossCheckProcesses();
+	static std::vector<KERNEL_MODULE_ENTRY> GetModuleSnapshot(bool* succeeded = nullptr);
 	static bool CreateModuleSnapshot(unsigned long& count);
 	static bool QueryModulePage(unsigned long startIndex, unsigned long count, KERNEL_MODULE_ENTRY* entries, unsigned long& returnedCount);
 	static bool ReleaseModuleSnapshot();

@@ -3,7 +3,8 @@
 #include "KernelRuntime.h"
 
 NTSTATUS WinSysHandleEnumIoTimers(PIRP Irp, PIO_STACK_LOCATION stack) {
-	IO_TIMER_QUERY* query;
+	IO_TIMER_QUERY queryValue;
+	IO_TIMER_QUERY* query = &queryValue;
 	IO_TIMER_RESULT* resultHeader;
 	IO_TIMER_ENTRY* entries;
 	ULONG outputSize, maxEntries, entryCount = 0;
@@ -16,7 +17,7 @@ NTSTATUS WinSysHandleEnumIoTimers(PIRP Irp, PIO_STACK_LOCATION stack) {
 	if (outputSize < sizeof(IO_TIMER_RESULT) + sizeof(IO_TIMER_ENTRY))
 		return CompleteRequest(Irp, STATUS_BUFFER_TOO_SMALL, 0);
 
-	query = (IO_TIMER_QUERY*)Irp->AssociatedIrp.SystemBuffer;
+	queryValue = *(IO_TIMER_QUERY*)Irp->AssociatedIrp.SystemBuffer;
 	if (!query->Valid || query->IopTimerQueueHead == 0)
 		return CompleteRequest(Irp, STATUS_DEVICE_NOT_READY, 0);
 
@@ -43,6 +44,7 @@ NTSTATUS WinSysHandleEnumIoTimers(PIRP Irp, PIO_STACK_LOCATION stack) {
 			devObj = *(PDEVICE_OBJECT*)(timerBase + query->DeviceObjectOffset);
 			routine = *(PVOID*)(timerBase + query->TimerRoutineOffset);
 
+			RtlZeroMemory(&entries[entryCount], sizeof(entries[entryCount]));
 			entries[entryCount].DeviceObject = (ULONG_PTR)devObj;
 			entries[entryCount].TimerRoutine = (ULONG_PTR)routine;
 			entries[entryCount].DriverObject = 0;

@@ -76,7 +76,7 @@ NTSTATUS WinSysHandleListSsdt(PIRP Irp, PIO_STACK_LOCATION stack) {
 		if (maxServices > 500)
 			maxServices = 500;
 		for (i = 0; i < (int)maxServices; i++)
-			outBuffer[i] = (ULONG_PTR)((ssdt->pServiceTable[i] >> 4) + ssdtBase);
+			outBuffer[i] = (ULONG_PTR)(((LONG)ssdt->pServiceTable[i] >> 4) + ssdtBase);
 	}
 
 	return CompleteRequest(Irp, STATUS_SUCCESS, sizeof(ULONG_PTR) * 500);
