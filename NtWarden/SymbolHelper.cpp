@@ -595,7 +595,6 @@ SymbolHelper::~SymbolHelper() {
 }
 
 bool SymbolHelper::LoadSymbolsForModule(LoadedModuleInfo& module) {
-	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	if (!_initialized)
 		return false;
 
@@ -621,6 +620,9 @@ bool SymbolHelper::LoadSymbolsForModule(LoadedModuleInfo& module) {
 		}
 	}
 
+	// File parsing/downloads above are independent of DbgHelp. Only hold its
+	// process-wide lock while using the engine, so other helpers stay responsive.
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	auto base = SymLoadModuleExW(
 		_hProcess, nullptr, imagePath.c_str(), nullptr,
 		module.BaseAddress, module.ImageSize, nullptr, 0

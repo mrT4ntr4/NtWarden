@@ -11,6 +11,8 @@ void SymbolChecks();
 void RegistryChecks();
 void PropertyChecks();
 void ObjectChecks();
+void MiniFilterChecks();
+void SymbolLockChecks();
 int main() {
  try {
   LolDriversDb::s_hashMap["abc"].Description = "original";
@@ -24,6 +26,8 @@ int main() {
   RegistryChecks();
   PropertyChecks();
   ObjectChecks();
+  MiniFilterChecks();
+  SymbolLockChecks();
   const wchar_t text[] = L"ABhidden";
   if (RegistryData::RegDataToString(REG_SZ, reinterpret_cast<const BYTE*>(text), 4) != L"AB") throw std::runtime_error("registry preview must stop at byte count without NUL");
 

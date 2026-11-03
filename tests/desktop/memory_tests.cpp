@@ -23,7 +23,14 @@ bool RemoteClient::MemoryWrite(const MEMORY_WRITE_REQUEST&, MEMORY_WRITE_RESULT&
 bool FixtureDriverHelper::MemoryRead(const MEMORY_READ_REQUEST&, MEMORY_READ_RESULT&) { ++localReads; return false; }
 bool FixtureDriverHelper::MemoryWrite(const MEMORY_WRITE_REQUEST&, MEMORY_WRITE_RESULT&) { return false; }
 const wchar_t* FixtureDriverHelper::GetLastErrorText() { return L"fixture"; }
-std::string Utils::WideToUtf8(const wchar_t*) { return "fixture"; }
+std::string Utils::WideToUtf8(const wchar_t* value) {
+ if (!value || !*value) return {};
+ auto size = WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
+ if (size <= 0) throw std::runtime_error("fixture UTF-8 conversion failed");
+ std::string result(size, '\0');
+ WideCharToMultiByte(CP_UTF8, 0, value, -1, result.data(), size, nullptr, nullptr);
+ result.pop_back(); return result;
+}
 void MemoryChecks() {
  MemoryView view;
  view.ReadMemory();

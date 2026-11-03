@@ -222,6 +222,7 @@ void MiniFilterView::BuildWindow() {
 				bool selected = (_selectedFilter == row);
 				if (ImGui::Selectable(name.c_str(), selected,
 					ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowItemOverlap)) {
+					if (_selectedFilterName != f.FilterName) _instances.clear();
 					_selectedFilter = row;
 					_selectedFilterName = f.FilterName;
 					EnumFilterInstances(_selectedFilterName, _instances);
