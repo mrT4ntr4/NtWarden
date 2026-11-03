@@ -115,3 +115,5 @@
 - [ ] Compare original and new GUI in the unchanged VMware guest when access allows; record startup, idle CPU, working set, thread count, frame times, and delayed-refresh responsiveness. Do not claim unperformed measurements.
 - [ ] Prepare the exact guest test artifacts before any approval needed to load the driver or alter guest security; leave host security and live drivers unchanged.
 - [ ] Report delivered fixes, evidence, artifact paths, and precise remaining guest-runtime limits; no push/merge.
+
+User amendment (2026-11-04): Show pet is optional and disabled by default; provide an explicit opt-in in Settings and skip pet rendering/animation while disabled. Task6 owns this change.

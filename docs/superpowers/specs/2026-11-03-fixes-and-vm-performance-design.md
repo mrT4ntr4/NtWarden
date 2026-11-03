@@ -37,3 +37,5 @@ The existing Windows 11 VMware VM (2 vCPU, 4 GB RAM, 3D enabled) is the intended
 ## Acceptance
 
 All agreed fixes are implemented or individually documented with evidence explaining why a review finding was incorrect/unreachable. Tests/build results and remaining runtime limits are recorded. The UI remains responsive during delayed/failed collection, remote failures never silently retarget local operations, and performance is assessed against an unchanged VM configuration when access allows.
+
+User amendment (2026-11-04): Show pet is optional and disabled by default; provide an explicit opt-in in Settings and skip pet rendering/animation while disabled. Task6 owns this change.
