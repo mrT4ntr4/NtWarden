@@ -61,7 +61,7 @@
 - [ ] Implement stable session/socket lifetime, total 5-second default deadlines, synchronized health/target state, and cancellation outside a blocked request lock.
 - [ ] Validate framing and bounded fields; retain remote intent after failure; reject captured-generation side effects when stale.
 - [ ] Keep serial server but bound idle/header/body/send waits. Fix bounded registry-value handling and object-directory continuation. Preserve existing auth-free capabilities.
-- [ ] Use Task 1 snapshot helper at server transaction boundaries; run checks/build server; self-review, commit, report.
+- [ ] Preserve wire paging: server create materializes Task 1 GetModuleSnapshot into session-owned storage and returns count; page slices it with checked ranges; release/disconnect clears it. Remote complete helper locks the full transaction. Run checks/build server; self-review, commit, report.
 
 ## Task 4: Trustworthy process analysis and task retirement
 
