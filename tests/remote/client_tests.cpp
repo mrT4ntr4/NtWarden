@@ -75,9 +75,93 @@ struct Peer {
 		worker.join();
 	}
 };
-int main() {
+
+#ifndef CLIENT_BASELINE
+static void TestTargetEpochs() {
+	const auto initialLocal = RemoteClient::GetSessionGeneration();
+	Check(!RemoteClient::IsRemoteMode() && initialLocal != 0, "initial local target has a nonzero epoch");
+	std::atomic<unsigned> sideEffects{0};
+	auto peer = [&](SOCKET socket) {
+		if (!PingPeer(socket))
+			return;
+		WinSysMessageHeader header{};
+		while (ReadRequest(socket, header)) {
+			if (header.MessageType == MSG_REQ_EPROCESS_OFFSETS) {
+				++sideEffects;
+				Reply(socket, MSG_RESP_EPROCESS_OFFSETS);
+			} else if (header.MessageType == MSG_REQ_MEMORY_WRITE) {
+				++sideEffects;
+				MemoryWriteResponseNet result{};
+				Reply(socket, MSG_RESP_MEMORY_WRITE, &result, sizeof(result));
+			} else {
+				Reply(socket, MSG_RESP_PROCESSES);
+			}
+		}
+	};
+	auto rejectLocalWork = [&](uint64_t capturedLocal) {
+		EPROCESS_OFFSETS offsets{};
+		MEMORY_WRITE_REQUEST input{};
+		MEMORY_WRITE_RESULT result{};
+		Check(!RemoteClient::SendEprocessOffsets(offsets, capturedLocal) && !RemoteClient::LastRequestSucceeded(),
+		      "captured local epoch rejects delayed offsets");
+		Check(!RemoteClient::MemoryWrite(input, result, capturedLocal) && !RemoteClient::LastRequestSucceeded(),
+		      "captured local epoch rejects delayed memory write");
+		RemoteClient::GetProcesses(); // Flush the peer's serialized request observations.
+		Check(RemoteClient::LastRequestSucceeded() && sideEffects == 0,
+		      "captured local side effects send no network requests");
+	};
+	{
+		Peer first(peer);
+		Check(RemoteClient::Connect("127.0.0.1", first.port), "first epoch test remote connects");
+		const auto firstRemote = RemoteClient::GetSessionGeneration();
+		Check(firstRemote > initialLocal, "first remote advances the local epoch");
+		rejectLocalWork(initialLocal);
+		RemoteClient::Disconnect();
+		const auto secondLocal = RemoteClient::GetSessionGeneration();
+		Check(!RemoteClient::IsRemoteMode() && secondLocal > firstRemote && secondLocal != initialLocal,
+		      "returning local invalidates old local work without epoch reuse");
+		Peer second(peer);
+		Check(RemoteClient::Connect("127.0.0.1", second.port), "second epoch test remote connects");
+		Check(RemoteClient::GetSessionGeneration() > secondLocal, "second remote advances the new local epoch");
+		rejectLocalWork(secondLocal);
+	}
+	{
+		std::atomic<bool> firstPing{false}, releaseFirst{false};
+		Peer first([&](SOCKET socket) {
+			WinSysMessageHeader header{};
+			ReadRequest(socket, header);
+			firstPing = true;
+			while (!releaseFirst)
+				std::this_thread::yield();
+			uint32_t version = WINSYS_PROTOCOL_VERSION_NET;
+			Reply(socket, MSG_RESP_PING, &version, sizeof(version));
+		});
+		bool oldConnected = true;
+		std::thread oldConnect([&] { oldConnected = RemoteClient::Connect("127.0.0.1", first.port); });
+		while (!firstPing)
+			std::this_thread::yield();
+		const auto firstPublished = RemoteClient::GetSessionGeneration();
+		Peer second(peer);
+		const bool newConnected = RemoteClient::Connect("127.0.0.1", second.port);
+		const auto secondPublished = RemoteClient::GetSessionGeneration();
+		releaseFirst = true;
+		oldConnect.join();
+		Check(newConnected && secondPublished > firstPublished, "overlapping connects publish increasing epochs");
+		Check(!oldConnected && RemoteClient::GetSessionGeneration() == secondPublished && RemoteClient::IsConnected(),
+		      "old connect completion cannot restore an older epoch");
+	}
+}
+#endif
+int main(int argc, char **argv) {
 	WSADATA w{};
 	WSAStartup(MAKEWORD(2, 2), &w);
+#ifndef CLIENT_BASELINE
+	TestTargetEpochs();
+	if (argc > 1 && strcmp(argv[1], "--target-epochs") == 0) {
+		printf("%d failures\n", failures);
+		return failures ? 1 : 0;
+	}
+#endif
 	{
 		Peer p([](SOCKET s) { PingPeer(s, 999); });
 		Check(!RemoteClient::Connect("127.0.0.1", p.port), "reject protocol version mismatch");

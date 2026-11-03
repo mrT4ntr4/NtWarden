@@ -32,7 +32,8 @@ struct Session {
 };
 std::mutex stateMutex;
 std::shared_ptr<Session> currentSession;
-uint64_t nextGeneration = 0;
+// Local mode is a target epoch too; zero is only an explicit request wildcard.
+uint64_t targetGeneration = 1;
 std::shared_ptr<Session> Current() {
 	std::lock_guard<std::mutex> lock(stateMutex);
 	return currentSession;
@@ -331,9 +332,9 @@ bool RemoteClient::Connect(const char *ip, uint16_t port) {
 		std::lock_guard<std::mutex> guard(stateMutex);
 		if (currentSession)
 			currentSession->Cancel();
-		if (++nextGeneration == 0)
-			++nextGeneration;
-		session->generation = nextGeneration;
+		if (++targetGeneration == 0)
+			++targetGeneration;
+		session->generation = targetGeneration;
 		currentSession = session;
 	}
 	Request operation(session, deadline, false);
@@ -359,6 +360,8 @@ void RemoteClient::Disconnect() {
 	if (currentSession)
 		currentSession->Cancel();
 	currentSession.reset();
+	if (++targetGeneration == 0)
+		++targetGeneration;
 }
 bool RemoteClient::IsConnected() {
 	auto session = Current();
@@ -368,8 +371,8 @@ bool RemoteClient::IsRemoteMode() {
 	return Current() != nullptr;
 }
 uint64_t RemoteClient::GetSessionGeneration() {
-	auto session = Current();
-	return session ? session->generation : 0;
+	std::lock_guard<std::mutex> guard(stateMutex);
+	return targetGeneration;
 }
 bool RemoteClient::LastRequestSucceeded() {
 	return lastSucceeded;
