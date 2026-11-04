@@ -19,7 +19,17 @@ void ObjectChecks();
 void MiniFilterChecks();
 void SymbolLockChecks();
 void NamespaceChecks();
+void SymbolRefreshOverlapChecks();
+void ObjectRefreshSortChecks();
 int main(int argc, char** argv) {
+ if (argc > 1 && std::string(argv[1]) == "closure") {
+  int failures=0;
+  for(auto check : {SymbolRefreshOverlapChecks,ObjectRefreshSortChecks}) {
+   try { check(); std::cout << "PASS closure fixture\n"; }
+   catch(const std::exception& error) { ++failures; std::cout << "FAIL " << error.what() << "\n"; }
+  }
+  return failures ? 1 : 0;
+ }
  if (argc > 1 && std::string(argv[1]) == "type-contention") {
   try { SymbolLockChecks(); std::cout << "PASS type contention\n"; return 0; }
   catch(const std::exception& error) { std::cout << "FAIL " << error.what() << "\n"; return 1; }
@@ -42,10 +52,12 @@ int main(int argc, char** argv) {
   MemoryChecks();
   LifecycleChecks();
   SymbolChecks();
+  SymbolRefreshOverlapChecks();
   RegistryChecks();
   ModuleCacheChecks();
   PropertyChecks();
   ObjectChecks();
+  ObjectRefreshSortChecks();
   NamespaceChecks();
   MiniFilterChecks();
   SymbolLockChecks();

@@ -59,7 +59,8 @@ private:
 
 	std::vector<std::shared_ptr<ProcessRow>> _processes;
 	std::shared_ptr<ProcessRow> _selectedProcess;
-	const ImGuiTableColumnSortSpecs* _specs = nullptr;
+	int _sortColumn{ -1 };
+	bool _sortAscending{ true };
 	bool _loaded{ false };
 	bool _processRefreshRequested{ false };
 	std::future<TargetResult<std::vector<KERNEL_PROCESS_ENTRY>>> _processFuture;

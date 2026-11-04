@@ -267,11 +267,14 @@ void ProcessObjectsView::PublishProcesses(const std::vector<KERNEL_PROCESS_ENTRY
 		_processes.push_back(std::move(row));
 	}
 
+	if (_sortColumn >= 0) DoSort(_sortColumn, _sortAscending);
 	_loaded = true;
 	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu kernel process objects (EPROCESS)", _processes.size());
 }
 
 void ProcessObjectsView::DoSort(int col, bool asc) {
+	_sortColumn = col;
+	_sortAscending = asc;
 	std::sort(_processes.begin(), _processes.end(), [=](const auto& a, const auto& b) {
 		switch (col) {
 		case 0: return SortHelper::SortStrings(a->ImageName, b->ImageName, asc);
@@ -327,8 +330,6 @@ void ProcessObjectsView::BuildToolBar() {
 	Separator();
 	if (Button("Refresh")) {
 		RefreshProcesses();
-		if (_specs)
-			DoSort(_specs->ColumnIndex, _specs->SortDirection == ImGuiSortDirection_Ascending);
 	}
 	SameLine();
 	DrawFilterToolbar();
@@ -408,9 +409,8 @@ void ProcessObjectsView::BuildTable() {
 		}
 
 		auto specs = TableGetSortSpecs();
-		if (specs && specs->SpecsDirty) {
-			_specs = specs->Specs;
-			DoSort(_specs->ColumnIndex, _specs->SortDirection == ImGuiSortDirection_Ascending);
+		if (specs && specs->SpecsDirty && specs->SpecsCount > 0) {
+			DoSort(specs->Specs[0].ColumnIndex, specs->Specs[0].SortDirection == ImGuiSortDirection_Ascending);
 			specs->SpecsDirty = false;
 		}
 

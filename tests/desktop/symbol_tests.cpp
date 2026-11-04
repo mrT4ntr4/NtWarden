@@ -3,14 +3,32 @@
 #include <stdexcept>
 #include <atomic>
 #include <functional>
+#include <Psapi.h>
 #define private public
 #include "SymbolView.h"
 #undef private
+static std::promise<void>* localModulesEntered;
+static std::shared_future<void> localModulesGate;
+static BOOL WINAPI FixtureSymbolModules(HANDLE,HMODULE* modules,DWORD,DWORD* needed,DWORD) {
+ if(localModulesEntered) { localModulesEntered->set_value(); localModulesGate.wait(); }
+ modules[0]=reinterpret_cast<HMODULE>(0xB000); *needed=sizeof(HMODULE); return TRUE;
+}
+static DWORD WINAPI FixtureSymbolPath(HANDLE,HMODULE,LPWSTR path,DWORD count) { wcscpy_s(path,count,L"B.dll"); return 5; }
+static BOOL WINAPI FixtureSymbolInfo(HANDLE,HMODULE,MODULEINFO* info,DWORD) { *info={}; info->lpBaseOfDll=reinterpret_cast<void*>(0xB000); info->SizeOfImage=0x1000; return TRUE; }
+#undef EnumProcessModulesEx
+#undef GetModuleFileNameExW
+#undef GetModuleInformation
+#define EnumProcessModulesEx FixtureSymbolModules
+#define GetModuleFileNameExW FixtureSymbolPath
+#define GetModuleInformation FixtureSymbolInfo
 #ifdef SYMBOL_VIEW_BASELINE
 #include "out/SymbolView-baseline.cpp"
 #else
 #include "../../NtWarden/SymbolView.cpp"
 #endif
+#undef EnumProcessModulesEx
+#undef GetModuleFileNameExW
+#undef GetModuleInformation
 
 // Keep this a lifecycle test: no DbgHelp initialization or host enumeration.
 WindowsBuildInfo WindowsVersionDetector::Detect() { return {}; }
@@ -22,9 +40,16 @@ bool SymbolHelper::LoadSymbolsFromPdb(const std::wstring&, const wchar_t*, DWORD
 std::wstring SymbolHelper::DownloadPdb(const std::wstring&, const std::wstring&) { return {}; }
 std::wstring SymbolHelper::DownloadPdbBySignature(const GUID&, DWORD, const char*, const std::wstring&) { return {}; }
 ULONG SymbolHelper::GetStructMemberOffset(DWORD64, const wchar_t*, const wchar_t*) { return 0; }
-bool SymbolHelper::LoadSymbolsForModule(LoadedModuleInfo&) { return false; }
-std::vector<SymbolEntry> SymbolHelper::EnumerateSymbols(const LoadedModuleInfo&) { return {}; }
-std::vector<SymbolEntry> SymbolHelper::EnumerateTypes(const LoadedModuleInfo&) { return {}; }
+static std::promise<void>* symbolLoadEntered;
+static std::shared_future<void> symbolLoadGate;
+static bool overlapLoad;
+bool SymbolHelper::LoadSymbolsForModule(LoadedModuleInfo& module) {
+ if(!overlapLoad) return false;
+ if(symbolLoadEntered) { symbolLoadEntered->set_value(); symbolLoadGate.wait(); }
+ module.SymbolsLoaded=true; return true;
+}
+std::vector<SymbolEntry> SymbolHelper::EnumerateSymbols(const LoadedModuleInfo&) { if(!overlapLoad) return {}; SymbolEntry entry; entry.Name=L"A-symbol"; return {entry}; }
+std::vector<SymbolEntry> SymbolHelper::EnumerateTypes(const LoadedModuleInfo&) { if(!overlapLoad) return {}; SymbolEntry entry; entry.Name=L"A-type"; return {entry}; }
 ULONG (*symbolTypeQuery)(DWORD64,const wchar_t*);
 ULONG SymbolHelper::GetStructSize(DWORD64 base, const wchar_t* name) { return symbolTypeQuery ? symbolTypeQuery(base,name) : 0; }
 std::vector<TypeMemberEntry> SymbolHelper::EnumerateTypeMembers(DWORD64, const wchar_t*) { return {}; }
@@ -113,4 +138,31 @@ void ProbeTypeSelectionAgainstDbgHelp(const std::function<void()>& unlock) {
  view.SelectType(L"retired"); view._typeFuture.wait(); view.ResetForTargetChange(); view.PollAsyncResults();
  symbolTypeQuery=original;
  if(!view._typeMembers.empty() || view._typeFuture.valid() || view._selectedTypeSize) throw std::runtime_error("type completion from prior scope/revision must drain hidden without publication");
+}
+
+void SymbolRefreshOverlapChecks() {
+ SetDesktopRemoteMode(false);
+ bool preserved=true,blocked=true;
+ for(bool bothReady : {false,true}) {
+  SymbolView view; view._activeScope=SymbolScope::User; view._modulesEnumerated=true;
+  LoadedModuleInfo old; old.Name=L"A.dll"; old.BaseAddress=0xA000; view._modules.push_back(old); view._selectedModuleIndex=0;
+  view._symbolHelper=std::make_shared<SymbolHelper>();
+  std::promise<void> modulesEntered,modulesRelease,loadEntered,loadRelease;
+  localModulesEntered=&modulesEntered; localModulesGate=modulesRelease.get_future().share();
+  symbolLoadEntered=&loadEntered; symbolLoadGate=loadRelease.get_future().share(); overlapLoad=true;
+  view.RefreshNow(SymbolScope::User); modulesEntered.get_future().wait();
+  view.LoadSymbolsAsync(0);
+  bool started=view._loadFuture.valid(); if(started) loadEntered.get_future().wait();
+  view.SelectType(L"A-type");
+  blocked=blocked && !started && !view._typeFuture.valid() && !view._typeInspectionRequested;
+  modulesRelease.set_value(); view._moduleFuture.wait(); localModulesEntered=nullptr;
+  if(!bothReady) view.PollAsyncResults();
+  loadRelease.set_value(); if(view._loadFuture.valid()) view._loadFuture.wait();
+  if(view._typeFuture.valid()) view._typeFuture.wait();
+  view.PollAsyncResults();
+  preserved=preserved && view._modules.size()==1 && view._modules[0].Name==L"B.dll" && view._moduleSymbols.empty() && view._moduleTypes.empty() && view._typeMembers.empty();
+  symbolLoadEntered=nullptr; overlapLoad=false;
+ }
+ SetDesktopRemoteMode(true);
+ if(!preserved || !blocked) throw std::runtime_error("pending module refresh must reject old A load/type requests and preserve B for both completion orders");
 }

@@ -9,9 +9,10 @@
 bool RemoteClient::GetKernelBase(KernelBaseInfoNet&) { return false; }
 static std::promise<void>* processEntered;
 static std::shared_future<void> processGate;
+static std::vector<KERNEL_PROCESS_ENTRY> processRows;
 std::vector<KERNEL_PROCESS_ENTRY> RemoteClient::GetProcessObjects() {
  if(processEntered) { processEntered->set_value(); processGate.wait(); }
- return {};
+ return processRows;
 }
 DriverHelper::CrossCheckResult RemoteClient::CrossCheckProcesses() { return {}; }
 bool RemoteClient::SendEprocessOffsets(const EPROCESS_OFFSETS&, uint64_t) { return false; }
@@ -73,4 +74,23 @@ void ObjectChecks() {
  if (!view._processes.empty() || view._selectedProcess || !view._crossCheckEntries.empty() || view._crossCheckRan)
   throw std::runtime_error("target reset must clear process-object selection and cross-check evidence");
  SetDesktopRemoteMode(true);
+}
+
+void ObjectRefreshSortChecks() {
+ SetDesktopRemoteMode(true); SetDesktopRequestSuccess(true);
+ ProcessObjectsView view;
+ auto refresh=[&](std::initializer_list<ULONG> ids) {
+  processRows.clear();
+  for(auto id:ids) { KERNEL_PROCESS_ENTRY entry{}; entry.ProcessId=id; processRows.push_back(entry); }
+  view.RefreshProcesses(); view._processFuture.wait(); view.PollAsyncResults();
+ };
+ refresh({20,3,10}); view.DoSort(1,true);
+ refresh({30,5,25});
+ bool ascending=view._processes.size()==3 && view._processes[0]->ProcessId==5 && view._processes[1]->ProcessId==25 && view._processes[2]->ProcessId==30;
+ view.DoSort(1,false); refresh({2,9,5});
+ bool descending=view._processes.size()==3 && view._processes[0]->ProcessId==9 && view._processes[1]->ProcessId==5 && view._processes[2]->ProcessId==2;
+ SetDesktopRequestSuccess(false); refresh({88,99});
+ bool retained=view._processes.size()==3 && view._processes[0]->ProcessId==9;
+ processRows.clear();
+ if(!ascending || !descending || !retained) throw std::runtime_error("process-object publication must preserve chosen ascending/descending sort and retain failed snapshot");
 }

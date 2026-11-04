@@ -197,6 +197,8 @@ SymbolView::ModuleResult SymbolView::CollectModules(TargetToken target, uint64_t
 }
 
 void SymbolView::LoadSymbolsAsync(int moduleIndex) {
+	// Displayed cached rows belong to the prior dataset until refresh retires.
+	if (_moduleFuture.valid() || _moduleRefreshRequested) return;
 	if (moduleIndex < 0 || moduleIndex >= static_cast<int>(_modules.size()))
 		return;
 
@@ -234,6 +236,7 @@ bool SymbolView::MatchesFilter(const std::wstring& name) const {
 }
 
 void SymbolView::SelectType(const std::wstring& typeName) {
+	if (_moduleFuture.valid() || _moduleRefreshRequested) return;
 	if (_selectedModuleIndex < 0 || _selectedModuleIndex >= static_cast<int>(_modules.size())) return;
 	_selectedTypeName = typeName;
 	_selectedTypeSize = 0;
@@ -247,6 +250,7 @@ void SymbolView::SelectType(const std::wstring& typeName) {
 }
 
 void SymbolView::StartTypeInspection() {
+	if (_moduleFuture.valid() || _moduleRefreshRequested) return;
 	if (!_typeInspectionRequested || _typeFuture.valid() || _loadFuture.valid()) return;
 	if (!_symbolHelper) { _typeInspectionRequested = false; return; }
 	if (_selectedModuleIndex < 0 || _selectedModuleIndex >= static_cast<int>(_modules.size())) { _typeInspectionRequested = false; return; }
