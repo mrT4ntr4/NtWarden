@@ -696,19 +696,17 @@ static void ImGui_ImplDX11_SetWindowSize(ImGuiViewport* viewport, ImVec2 size)
 {
     ImGui_ImplDX11_Data* bd = ImGui_ImplDX11_GetBackendData();
     ImGui_ImplDX11_ViewportData* vd = (ImGui_ImplDX11_ViewportData*)viewport->RendererUserData;
-    if (vd->RTView)
-    {
-        vd->RTView->Release();
-        vd->RTView = nullptr;
-    }
     if (vd->SwapChain)
     {
-        auto resize=vd->SwapChain->ResizeBuffers(0,(UINT)size.x,(UINT)size.y,DXGI_FORMAT_UNKNOWN,0);
-        if(FAILED(resize)) { ImGui_ImplDX11_ReportFailure("viewport resize",resize); return; }
-        ID3D11Texture2D* pBackBuffer=nullptr;
-        auto status=CheckedRenderTarget([&] { auto hr=vd->SwapChain->GetBuffer(0,IID_PPV_ARGS(&pBackBuffer)); return SUCCEEDED(hr) && !pBackBuffer ? E_FAIL : hr; },
-            [&] { return bd->pd3dDevice->CreateRenderTargetView(pBackBuffer,nullptr,&vd->RTView); },[&] { pBackBuffer->Release(); });
-        if(FAILED(status)) ImGui_ImplDX11_ReportFailure("viewport resize target",status);
+        auto status=ResizeRenderTarget([&] { bd->pd3dDeviceContext->OMSetRenderTargets(0,nullptr,nullptr); },
+            [&] { if(vd->RTView) { vd->RTView->Release(); vd->RTView=nullptr; } },
+            [&] { return vd->SwapChain->ResizeBuffers(0,(UINT)size.x,(UINT)size.y,DXGI_FORMAT_UNKNOWN,0); },
+            [&] {
+                ID3D11Texture2D* pBackBuffer=nullptr;
+                return CheckedRenderTarget([&] { auto hr=vd->SwapChain->GetBuffer(0,IID_PPV_ARGS(&pBackBuffer)); return SUCCEEDED(hr) && !pBackBuffer ? E_FAIL : hr; },
+                    [&] { return bd->pd3dDevice->CreateRenderTargetView(pBackBuffer,nullptr,&vd->RTView); },[&] { pBackBuffer->Release(); });
+            });
+        if(FAILED(status)) ImGui_ImplDX11_ReportFailure("viewport resize/target",status);
     }
 }
 

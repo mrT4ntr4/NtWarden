@@ -29,7 +29,6 @@ bool CreateRenderTarget();
 void CleanupRenderTarget();
 LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-static ULONGLONG g_LastInputTick=0;
 
 // Main code
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
@@ -101,9 +100,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
 	// Main loop
 	bool done = false;
 	int exitCode=0;
-	auto nextFrame=UiDeadline::Clock::now();
+	RenderPolicy::FrameSchedule frames;
+	UiDeadline occlusionProbe;
 	bool frameActive=false;
-	ULONGLONG seenInput=0;
 	while (!done)
 	{
 		// Poll and handle messages (inputs, window resize, etc.)
@@ -111,7 +110,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
 		MSG msg;
 		while (::PeekMessage(&msg, nullptr, 0U, 0U, PM_REMOVE))
 		{
-			if(RenderPolicy::IsInteractionMessage(msg.message)) g_LastInputTick=::GetTickCount64();
+			if(RenderPolicy::IsInteractionMessage(msg.message)) frames.NotifyWake(UiDeadline::Clock::now(),true);
 			::TranslateMessage(&msg);
 			::DispatchMessage(&msg);
 			if (msg.message == WM_QUIT) { done=true; exitCode=static_cast<int>(msg.wParam); }
@@ -120,28 +119,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
 			break;
 		g.GetTabManager().PollAsyncResults();
 		auto now=UiDeadline::Clock::now();
-		if(seenInput!=g_LastInputTick) { seenInput=g_LastInputTick; nextFrame=now; }
 		const bool mainVisible=::IsWindowVisible(hwnd) && !::IsIconic(hwnd);
 		const bool overlayVisible=g.GetTabManager().IsPerformanceOverlayVisible();
-		const bool anyVisible=RenderPolicy::AnyVisible(mainVisible,overlayVisible);
-		if(now<nextFrame || !anyVisible) {
-			auto milliseconds=std::chrono::duration_cast<std::chrono::milliseconds>(nextFrame-now).count();
-			DWORD timeout=anyVisible ? static_cast<DWORD>((std::max)(1ll,(std::min)(50ll,milliseconds))) : 50;
-			auto wake=UiWakeEvent();
-			auto wait=::MsgWaitForMultipleObjectsEx(wake ? 1 : 0,wake ? &wake : nullptr,timeout,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
-			if(wake && wait==WAIT_OBJECT_0) nextFrame=UiDeadline::Clock::now();
-			continue;
-		}
-		auto& settings=g.GetSettings();
-		const bool active=frameActive || ::GetTickCount64()-g_LastInputTick<1000;
-		nextFrame=now+RenderPolicy::FrameInterval(settings.VmMode,active);
-		if(g_SwapChainOccluded && mainVisible) {
+		if(g_SwapChainOccluded && mainVisible && occlusionProbe.Take(now,std::chrono::milliseconds(200))) {
 			auto test=g_pSwapChain->Present(0,DXGI_PRESENT_TEST);
 			if(FAILED(test)) { LoggerView::AddLog(LoggerView::UserModeLog,"D3D presentation test failed (0x%08X)",static_cast<unsigned>(test)); exitCode=1; break; }
 			g_SwapChainOccluded=test==DXGI_STATUS_OCCLUDED;
 		}
 		const bool drawMain=RenderPolicy::SubmitMain(mainVisible,g_SwapChainOccluded);
-		if(!drawMain && !overlayVisible) { nextFrame=now+std::chrono::milliseconds(200); continue; }
+		const bool anyVisible=RenderPolicy::AnyVisible(drawMain,overlayVisible);
+		auto& settings=g.GetSettings();
+		const auto nextFrame=frames.Deadline(settings.VmMode,frames.Active(now,frameActive));
+		if(!frames.Due(now,settings.VmMode,frameActive) || !anyVisible) {
+			auto milliseconds=std::chrono::duration_cast<std::chrono::milliseconds>(nextFrame-now).count();
+			DWORD timeout=anyVisible ? static_cast<DWORD>((std::max)(1ll,(std::min)(50ll,milliseconds))) : 50;
+			auto wake=UiWakeEvent();
+			auto wait=::MsgWaitForMultipleObjectsEx(wake ? 1 : 0,wake ? &wake : nullptr,timeout,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+			if(wake && wait==WAIT_OBJECT_0) frames.NotifyWake(UiDeadline::Clock::now(),false);
+			continue;
+		}
 		const bool viewports=g.GetTabManager().IsPerformanceOverlayEnabled() || (!settings.VmMode && settings.ExtraViewports);
 		if(viewports) io.ConfigFlags|=ImGuiConfigFlags_ViewportsEnable;
 		else io.ConfigFlags&=~ImGuiConfigFlags_ViewportsEnable;
@@ -149,10 +145,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
 		// Handle window resize (we don't resize directly in the WM_SIZE handler)
 		if (g_ResizeWidth != 0 && g_ResizeHeight != 0)
 		{
-			CleanupRenderTarget();
-			auto resize=g_pSwapChain->ResizeBuffers(0,g_ResizeWidth,g_ResizeHeight,DXGI_FORMAT_UNKNOWN,0);
+			auto resize=ResizeRenderTarget([&] { g_pd3dDeviceContext->OMSetRenderTargets(0,nullptr,nullptr); },
+				[&] { CleanupRenderTarget(); },
+				[&] { return g_pSwapChain->ResizeBuffers(0,g_ResizeWidth,g_ResizeHeight,DXGI_FORMAT_UNKNOWN,0); },
+				[&] { return CreateRenderTarget() ? S_OK : E_FAIL; });
 			g_ResizeWidth=g_ResizeHeight=0;
-			if(FAILED(resize) || !CreateRenderTarget()) {
+			if(FAILED(resize)) {
 				LoggerView::AddLog(LoggerView::UserModeLog,"D3D resize/resource failed (0x%08X); device reason 0x%08X",static_cast<unsigned>(resize),static_cast<unsigned>(g_pd3dDevice->GetDeviceRemovedReason()));
 				exitCode=1; break;
 			}
@@ -199,6 +197,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
 			ImGui::RenderPlatformWindowsDefault();
 		}
 
+		frames.Submitted(now);
 		if(drawMain) {
 			auto hr=g_pSwapChain->Present(0,0);
 			g_SwapChainOccluded=hr==DXGI_STATUS_OCCLUDED;
@@ -291,7 +290,6 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 
 LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-	if(RenderPolicy::IsInteractionMessage(msg)) g_LastInputTick=::GetTickCount64();
 	if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
 		return true;
 

@@ -538,7 +538,7 @@ void RegistryView::QueueRequest(const RegistryNode& node,bool values) {
  if(values) std::erase_if(_requests,[](auto& request){return request.Values;});
  if(_requests.size()>=32) _requests.pop_front();
  _requests.push_back({node.RootKey,node.SubKeyPath,node.FullPath,values});
- PollAsyncResults();
+ // Publication belongs to the outer pump, never recursive tree/navigation code.
 }
 void RegistryView::PollAsyncResults() {
  if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {

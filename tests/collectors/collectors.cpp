@@ -34,6 +34,9 @@ void operator delete[](void* p, size_t) noexcept { Free(p, true); }
 static bool fullLayout;
 static std::vector<MEMORY_BASIC_INFORMATION> regions;
 static size_t regionIndex;
+static size_t regionFailureIndex=SIZE_MAX,regionShortIndex=SIZE_MAX;
+static bool regionExitQueryFails=false;
+static DWORD regionError=ERROR_ACCESS_DENIED,regionExitCode=STILL_ACTIVE;
 static std::vector<BYTE> snapshot;
 static std::vector<NTSTATUS> statuses;
 static size_t queryIndex;
@@ -43,10 +46,12 @@ static LONGLONG clockTicks;
 static void Check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
 
 static SIZE_T WINAPI FixtureVirtualQueryEx(HANDLE, LPCVOID, PMEMORY_BASIC_INFORMATION info, SIZE_T) {
-    if (regionIndex == regions.size()) return 0;
-    *info = regions[regionIndex++];
-    return sizeof(*info);
+    if(regionIndex==regionFailureIndex) { SetLastError(regionError); return 0; }
+    if (regionIndex == regions.size()) { SetLastError(ERROR_INVALID_PARAMETER); return 0; }
+    auto index=regionIndex; *info = regions[regionIndex++];
+    return index==regionShortIndex ? sizeof(*info)-1 : sizeof(*info);
 }
+static BOOL WINAPI FixtureExitCode(HANDLE, LPDWORD code) { *code=regionExitCode; return !regionExitQueryFails; }
 static BOOL WINAPI FixtureCloseHandle(HANDLE) { return TRUE; }
 static BOOL WINAPI FixtureCounter(LARGE_INTEGER* ticks) { ticks->QuadPart = (clockTicks += 1000); return TRUE; }
 static BOOL WINAPI FixtureFrequency(LARGE_INTEGER* ticks) { ticks->QuadPart = 1000; return TRUE; }
@@ -64,6 +69,7 @@ static NTSTATUS NTAPI FixtureQuery(SYSTEM_INFORMATION_CLASS kind, PVOID buffer, 
 }
 
 #define VirtualQueryEx FixtureVirtualQueryEx
+#define GetExitCodeProcess FixtureExitCode
 #define CloseHandle FixtureCloseHandle
 #define QueryPerformanceCounter FixtureCounter
 #define QueryPerformanceFrequency FixtureFrequency
@@ -102,7 +108,7 @@ static MEMORY_BASIC_INFORMATION Region(size_t address, size_t size = 4096, DWORD
     return mi;
 }
 static void Enumerate(WinSys::ProcessVMTracker& tracker, std::vector<MEMORY_BASIC_INFORMATION> next) {
-    regions = std::move(next); regionIndex = 0; tracker.EnumRegions();
+    regions = std::move(next); regionIndex = 0; regionFailureIndex=regionShortIndex=SIZE_MAX; regionExitCode=STILL_ACTIVE; regionExitQueryFails=false; tracker.EnumRegions();
 }
 static void UnchangedRegions(size_t count) {
     WinSys::ProcessVMTracker tracker(reinterpret_cast<HANDLE>(1));
@@ -143,6 +149,37 @@ static void EmptyRegions() {
     WinSys::ProcessVMTracker empty(reinterpret_cast<HANDLE>(1));
     Enumerate(empty, {}); Enumerate(empty, {Region(0)});
     Check(empty.GetNewRegions().size() == 1, "addition after initial empty snapshot");
+}
+
+static void RegionQueryOutcome() {
+    WinSys::ProcessVMTracker tracker(reinterpret_cast<HANDLE>(1));
+    Enumerate(tracker,{Region(0),Region(4096),Region(8192)});
+    Enumerate(tracker,{Region(0),Region(4096)});
+    Check(tracker.GetOldRegions().size()==1,"region fixture primes prior closure delta");
+    auto prior=tracker.GetRegions(); Check(prior.size()==2,"region outcome fixture setup");
+    regions={Region(0,8192)}; regionIndex=0; regionFailureIndex=1; regionError=ERROR_ACCESS_DENIED;
+    tracker.EnumRegions();
+    Check(tracker.GetRegions()==prior,"failed partial region walk preserves prior snapshot");
+    Check(!Succeeded(tracker,0) && tracker.GetNewRegions().empty() && tracker.GetOldRegions().empty(),"failed region walk reports outcome and clears stale deltas");
+    regionIndex=0; regionFailureIndex=0; regionError=ERROR_INVALID_HANDLE; tracker.EnumRegions();
+    Check(!Succeeded(tracker,0) && tracker.GetRegions()==prior,"initial region query failure preserves previous rows");
+    regions={Region(0)}; regionIndex=0; regionFailureIndex=SIZE_MAX; regionExitCode=0; tracker.EnumRegions();
+    Check(!Succeeded(tracker,0) && tracker.GetRegions()==prior,"terminated process is not successful query end");
+    Enumerate(tracker,{Region(0)});
+    Check(Succeeded(tracker,0) && tracker.GetRegions().size()==1 && tracker.GetOldRegions().size()==1,"valid completion after failure publishes once");
+    Enumerate(tracker,{});
+    Check(Succeeded(tracker,0) && tracker.GetRegions().empty() && tracker.GetOldRegions().size()==1,"documented query-end empty completion succeeds");
+    Enumerate(tracker,{}); Check(tracker.GetOldRegions().empty(),"empty completion does not replay closures");
+    Enumerate(tracker,{Region(0)}); prior=tracker.GetRegions();
+    regionExitQueryFails=true; regionIndex=0; tracker.EnumRegions();
+    Check(!Succeeded(tracker,0) && tracker.GetRegions()==prior,"unknown process liveness cannot complete a walk");
+    regionExitQueryFails=false; regionShortIndex=0; regionIndex=0; tracker.EnumRegions();
+    Check(!Succeeded(tracker,0) && tracker.GetRegions()==prior,"short native region result cannot publish");
+    regionShortIndex=SIZE_MAX;
+    regions={Region(0,4096),Region(4096,SIZE_MAX)}; regionIndex=0; tracker.EnumRegions();
+    Check(!Succeeded(tracker,0) && tracker.GetRegions()==prior,"wrapping region cannot complete a walk");
+    regions={Region(0,0)}; regionIndex=0; tracker.EnumRegions();
+    Check(!Succeeded(tracker,0) && tracker.GetRegions()==prior,"zero-size region cannot complete a walk");
 }
 
 static void SetSnapshot(std::initializer_list<uint32_t> tids, LONGLONG cpuTime = 0, uint32_t processId = 42) {
@@ -271,7 +308,7 @@ int main(int argc, char** argv) {
     run("thread snapshots", Threads); run("query failure and timing", QueryFailureAndTiming);
     run("retry with length", [] { Retry(true); }); run("retry without length", [] { Retry(false); });
     run("bounded retries", [] { BoundedRetry(false); }); run("oversized query", [] { BoundedRetry(true); });
-    run("SID copy", SidCopy); run("extra storage ownership", ExtraStorage);
-    std::cout << (fullLayout ? "extended" : "standard") << ": " << (15 - failed) << "/15 passed\n";
+    run("SID copy", SidCopy); run("extra storage ownership", ExtraStorage); run("region query outcome", RegionQueryOutcome);
+    std::cout << (fullLayout ? "extended" : "standard") << ": " << (16 - failed) << "/16 passed\n";
     return failed ? 1 : 0;
 }

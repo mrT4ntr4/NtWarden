@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "DriverHelper.h"
 #include <mutex>
+#include <algorithm>
 #include <new>
 #include "DriverHelperCopy.h"
 #include "SecurityHelper.h"
@@ -150,17 +151,25 @@ bool DriverHelper::UpdateDriver() {
 }
 
 MODULE_INFO* DriverHelper::GetCallbacks(const CALLBACK_QUERY& query) {
-	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
-	ZeroMemory(gg, sizeof(gg));
-	if (!OpenDevice())
-		return gg;
-
-	DWORD bytes = 0;
-	::DeviceIoControl(_hDevice, IOCTL_WINSYS_LIST_CALLBACKS,
-		(LPVOID)&query, sizeof(query),
-		&gg, sizeof(MODULE_INFO) * 200, &bytes, nullptr);
-
+	// Preserve the existing fixed-array ABI for legacy callers.
+	auto rows=GetCallbackSnapshot(query);
+	ZeroMemory(gg,sizeof(gg)); std::copy(rows.begin(),rows.end(),std::begin(gg));
 	return gg;
+}
+std::vector<MODULE_INFO> DriverHelper::GetCallbackSnapshot(const CALLBACK_QUERY& query,bool* succeeded) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
+	if(succeeded) *succeeded=false;
+	if(!OpenDevice()) return {};
+	std::vector<MODULE_INFO> rows(200);
+	const DWORD capacity=sizeof(MODULE_INFO)*200;
+	DWORD bytes=0;
+	if(!::DeviceIoControl(_hDevice,IOCTL_WINSYS_LIST_CALLBACKS,(LPVOID)&query,sizeof(query),rows.data(),capacity,&bytes,nullptr)) return {};
+	// The native handler returns at least one zero sentinel for an empty list.
+	if(bytes<sizeof(MODULE_INFO) || bytes>capacity || bytes%sizeof(MODULE_INFO)) { ::SetLastError(ERROR_INVALID_DATA); return {}; }
+	rows.resize(bytes/sizeof(MODULE_INFO));
+	rows.erase(std::find_if(rows.begin(),rows.end(),[](const auto& row) { return row.addr==0; }),rows.end());
+	if(succeeded) *succeeded=true;
+	return rows;
 }
 
 ULONG_PTR* DriverHelper::GetSSDT() {

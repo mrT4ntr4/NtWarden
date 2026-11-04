@@ -21,6 +21,8 @@
 #include "../../NtWarden/Callbacks.cpp"
 void SetDesktopRequestSuccess(bool);
 void AdvanceDesktopEpoch();
+void SetDesktopRemoteMode(bool);
+void SetCallbackProducerFixture(int);
 static bool diagnosticSuccess,diagnosticEmpty;
 static uint32_t diagnosticOptions;
 bool RemoteClient::GetCiPolicy(uint32_t& value) { value=diagnosticOptions; SetDesktopRequestSuccess(diagnosticSuccess); return diagnosticSuccess; }
@@ -63,4 +65,15 @@ void DiagnosticChecks() {
  CallbackSnapshot data; data.Rows[0].addr=999; stale.set_value({old,std::move(data),true}); Callbacks::PollAsyncResults();
  if(obcallbacks_info[0].addr || g_callbackFuture.valid()) throw std::runtime_error("hidden callback pump discards old target and drains work");
  Callbacks::Shutdown();
+ SetDesktopRemoteMode(false); Callbacks::ResetForTargetChange(); g_callbacksSymbolsResolved=true;
+ auto localRefresh=[&](int mode) { SetCallbackProducerFixture(mode); Callbacks::Refresh(); g_callbackFuture.wait(); Callbacks::PollAsyncResults(); };
+ localRefresh(0);
+ if(obcallbacks_info[0].addr!=0x42 || g_integrityEntries.size()!=1) throw std::runtime_error("local callback producer fixture setup");
+ for(int failure:{1,5,3,4}) {
+  localRefresh(failure);
+  if(obcallbacks_info[0].addr!=0x42 || g_integrityEntries.size()!=1) throw std::runtime_error("local callback producer failure must retain callback and integrity snapshots");
+ }
+ localRefresh(2);
+ if(obcallbacks_info[0].addr || !g_integrityEntries.empty()) throw std::runtime_error("local successful empty callback result clears snapshots");
+ SetCallbackProducerFixture(0); SetDesktopRemoteMode(true); Callbacks::ResetForTargetChange(); Callbacks::Shutdown();
 }

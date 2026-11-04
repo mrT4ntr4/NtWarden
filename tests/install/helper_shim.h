@@ -14,6 +14,8 @@
 #include <winioctl.h>
 static std::wstring sandbox;
 static bool failRead = false, shortWrite = false;
+static int callbackIoMode=0;
+static bool callbackOpenFail=false;
 UINT TestSystemDirectory(LPWSTR path, UINT n)
 {
     auto p = sandbox + L"\\destination";
@@ -28,8 +30,10 @@ DWORD TestModuleFileName(HMODULE, LPWSTR path, DWORD n)
 }
 HANDLE TestCreateFile(LPCWSTR p, DWORD a, DWORD s, LPSECURITY_ATTRIBUTES sa, DWORD d, DWORD f, HANDLE t)
 {
-    if (!wcscmp(p, KWINSYS_DEVNAME))
+    if (!wcscmp(p, KWINSYS_DEVNAME)) {
+        if(callbackOpenFail) { SetLastError(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
         return CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
     return CreateFileW(p, a, s, sa, d, f, t);
 }
 BOOL TestReadFile(HANDLE h, LPVOID p, DWORD n, LPDWORD read, LPOVERLAPPED ov)
@@ -65,6 +69,13 @@ static std::atomic<int> activeSnapshots{0}, interleavings{0};
 BOOL TestDeviceIoControl(HANDLE, DWORD code, LPVOID in, DWORD, LPVOID out, DWORD outSize, LPDWORD bytes, LPOVERLAPPED)
 {
     *bytes = 0;
+    if(code==IOCTL_WINSYS_LIST_CALLBACKS) {
+        if(callbackIoMode==1) { SetLastError(ERROR_GEN_FAILURE); return FALSE; }
+        memset(out,0,outSize);
+        if(callbackIoMode!=2) { static_cast<MODULE_INFO*>(out)[0].addr=0x42; }
+        *bytes=callbackIoMode==3 ? sizeof(MODULE_INFO)-1 : callbackIoMode==4 ? outSize+1 : sizeof(MODULE_INFO);
+        return TRUE;
+    }
     if (code == IOCTL_WINSYS_CREATE_MODULE_SNAPSHOT)
     {
         if (++activeSnapshots != 1)

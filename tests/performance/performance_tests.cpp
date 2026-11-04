@@ -33,8 +33,34 @@ static DWORD WINAPI Owner6(PMIB_TCP6ROW_OWNER_MODULE, TCPIP_OWNER_MODULE_INFO_CL
 #include "../../WinSys/ActiveConnectionTracker.cpp"
 #undef GetExtendedTcpTable
 static MIB_TCPROW_OWNER_MODULE Row(DWORD remote, LONGLONG created = 10) { MIB_TCPROW_OWNER_MODULE r{}; r.dwOwningPid=42; r.dwLocalAddr=1; r.dwLocalPort=80; r.dwRemoteAddr=remote; r.dwRemotePort=443; r.liCreateTimestamp.QuadPart=created; r.dwState=MIB_TCP_STATE_ESTAB; return r; }
+static void FrameWakeChecks() {
+ using namespace std::chrono_literals;
+ auto start=UiDeadline::Clock::time_point{}+1s;
+ for(bool input:{true,false}) {
+  RenderPolicy::FrameSchedule schedule; int frames=0;
+  for(int millisecond=0;millisecond<1000;++millisecond) {
+   auto time=start+std::chrono::milliseconds(millisecond);
+   schedule.NotifyWake(time,input); // Dense input or completed metadata/log jobs.
+   if(schedule.Due(time,true,false)) { ++frames; schedule.Submitted(time); }
+  }
+  Check(frames<=(input ? 31 : 5),input ? "dense input must retain interaction cap" : "dense completions must retain idle cap");
+ }
+ RenderPolicy::FrameSchedule transition; transition.Submitted(start);
+ transition.NotifyWake(start+10ms,true);
+ Check(!transition.Due(start+10ms,true,false) && transition.Due(start+34ms,true,false),"input adjusts interval from last submission without an unconditional frame");
+}
+static void ResizeOrderChecks() {
+ bool bound=true,owned=true; std::vector<int> order;
+ auto status=ResizeRenderTarget([&] {bound=false;order.push_back(1);},[&] {Check(!bound,"unbind before releasing the application RTV");owned=false;order.push_back(2);},
+  [&] {Check(!bound && !owned,"resize owns no bound/application backbuffer references");order.push_back(3);return S_OK;},[&] {order.push_back(4);return S_OK;});
+ Check(SUCCEEDED(status) && order==std::vector<int>{1,2,3,4},"production resize transaction order");
+ int creates=0; status=ResizeRenderTarget([]{},[]{},[]{return E_FAIL;},[&] {++creates;return S_OK;});
+ Check(FAILED(status) && creates==0,"failed resize must not create or use a target");
+}
 void ServiceProducerChecks();
 int main() { try {
+ FrameWakeChecks();
+ ResizeOrderChecks();
  ServiceProducerChecks();
  WinSys::ActiveConnectionTracker t; t.SetTrackingFlags(WinSys::ConnectionType::Tcp | WinSys::ConnectionType::TcpV6);
  tcp4={Row(2),Row(3)}; Check(t.EnumConnections()==2, "fixture setup");

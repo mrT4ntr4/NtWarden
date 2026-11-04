@@ -17,6 +17,7 @@ struct DriverHelper abstract final {
 	static bool CloseDevice();
 
 	static MODULE_INFO* GetCallbacks(const CALLBACK_QUERY& query);
+	static std::vector<MODULE_INFO> GetCallbackSnapshot(const CALLBACK_QUERY& query,bool* succeeded=nullptr);
 	static ULONG_PTR* GetSSDT();
 	static MODULE_INFO* GetModules();
 	static std::vector<KERNEL_PROCESS_ENTRY> GetProcessObjects();

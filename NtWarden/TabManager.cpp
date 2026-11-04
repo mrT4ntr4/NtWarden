@@ -7,6 +7,7 @@
 #include "DriverHelper.h"
 #include "RemoteClient.h"
 #include "Callbacks.h"
+#include "ViewResult.h"
 #include "ProcessInfoEx.h"
 
 #include "SecurityHelper.h"
@@ -130,7 +131,13 @@ TabManager::TabManager() {
  _procView=std::make_unique<ProcessesView>();
 }
 void TabManager::PollAsyncResults() {
- SyncTarget(); PollDriverStatus(); PumpKernelLogs();
+ auto connect=PumpTargetCompletion(_remoteConnectFuture,_remoteConnectPending,[&] { SyncTarget(); },[&](const SysInfoNet& info) {
+  Globals::Get().SetRemoteSysInfo(info); Globals::Get().SetRemoteMode(true);
+  Globals::Get().SetRemoteAddress(std::string(_remoteIP)+":"+std::to_string(_remotePort));
+  LoggerView::AddLog(LoggerView::UserModeLog,"Connected to %s:%d",_remoteIP,_remotePort);
+ },"Remote connection");
+ if(connect==TargetCompletion::Discarded) LoggerView::AddLog(LoggerView::UserModeLog,"Remote connection/system information unavailable for %s:%d",_remoteIP,_remotePort);
+ PollDriverStatus(); PumpKernelLogs();
  if(_procView) _procView->PollAsyncResults();
  if(_svcView) _svcView->PollAsyncResults();
  if(_netView) _netView->PollAsyncResults();
@@ -181,21 +188,6 @@ bool TabManager::IsPerformanceOverlayVisible() const {
 }
 
 void TabManager::BuildTabs() {
-	SyncTarget();
-	if (_remoteConnectPending && _remoteConnectFuture.valid() &&
-		_remoteConnectFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_remoteConnectPending=false;
-		try {
-			auto result=_remoteConnectFuture.get();
-			if(result.CanPublish()) {
-				Globals::Get().SetRemoteSysInfo(result.Value);
-				Globals::Get().SetRemoteMode(true);
-				Globals::Get().SetRemoteAddress(std::string(_remoteIP)+":"+std::to_string(_remotePort));
-				LoggerView::AddLog(LoggerView::UserModeLog,"Connected to %s:%d",_remoteIP,_remotePort);
-			} else LoggerView::AddLog(LoggerView::UserModeLog,"Remote connection/system information unavailable for %s:%d",_remoteIP,_remotePort);
-		} catch(const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog,"Remote connection failed: %s",error.what()); }
-	}
-
 	PollAsyncResults();
 
 	static bool opt_fullscreen = true;

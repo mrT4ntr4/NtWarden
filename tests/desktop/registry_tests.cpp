@@ -14,6 +14,24 @@ void RegistryChecks() {
  RegistryView view;
  view.Refresh();
  if (view._roots.empty()) throw std::runtime_error("registry fixture setup must create hive roots before selection");
+ // Complete an ancestor refresh while a child is queuing during traversal.
+ // Compare ownership only: the failing baseline may retire the child, so never
+ // dereference it after QueueRequest until the ownership assertion passes.
+ for(int i=0;i<4 && (view._refreshFuture.valid() || !view._requests.empty());++i) { if(view._refreshFuture.valid()) view._refreshFuture.wait(); view.PollAsyncResults(); }
+ if(view._refreshFuture.valid() || !view._requests.empty()) throw std::runtime_error("registry fixture must drain setup before ancestor case");
+ auto& root=*view._roots.front();
+ auto child=std::make_unique<RegistryView::RegistryNode>(); child->Name=L"child"; child->FullPath=root.FullPath+L"\\child";
+ auto* originalChild=child.get(); root.Children.push_back(std::move(child)); view._selectedNode=originalChild;
+ RegistryView::Snapshot replacement; replacement.Node.FullPath=root.FullPath;
+ auto nextChild=std::make_unique<RegistryView::RegistryNode>(); nextChild->Name=L"child"; nextChild->FullPath=originalChild->FullPath;
+ auto* publishedChild=nextChild.get(); replacement.Node.Children.push_back(std::move(nextChild));
+ std::promise<TargetResult<RegistryView::Snapshot>> ancestor; view._refreshFuture=ancestor.get_future();
+ ancestor.set_value({TargetToken::Capture(),std::move(replacement),true});
+ view.QueueRequest(*originalChild,false);
+ if(root.Children.size()!=1 || root.Children.front().get()!=originalChild) throw std::runtime_error("queuing a child must not publish ready ancestor completion during traversal");
+ view.PollAsyncResults();
+ if(root.Children.front().get()!=publishedChild || view._selectedNode!=publishedChild) throw std::runtime_error("safe registry pump must replace ancestor children and rebind selection");
+ if(view._refreshFuture.valid()) { view._refreshFuture.wait(); view.PollAsyncResults(); }
  view._values.emplace_back(); view._values.back().Name = L"old hive value";
  view.SelectNode(view._roots.back().get());
  if (!view._values.empty()) throw std::runtime_error("failed registry selection query must not display another key's values");

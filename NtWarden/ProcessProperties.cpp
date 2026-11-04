@@ -106,8 +106,9 @@ void ProcessProperties::RefreshMemoryRegions() {
   if(!::DuplicateHandle(::GetCurrentProcess(),process->GetHandle(),::GetCurrentProcess(),&ownedHandle,0,FALSE,DUPLICATE_SAME_ACCESS)) return result;
   WinSys::ProcessVMTracker tracker(ownedHandle);
   tracker.EnumRegions();
-  for(auto& region:tracker.GetRegions()) result.Value.push_back(std::make_shared<WinSys::MemoryRegionItem>(*region));
-  result.Succeeded=tracker.IsValid(); WakeUi(); return result;
+  result.Succeeded=tracker.LastEnumerationSucceeded();
+  if(result.Succeeded) for(auto& region:tracker.GetRegions()) result.Value.push_back(std::make_shared<WinSys::MemoryRegionItem>(*region));
+  WakeUi(); return result;
  });
 }
 void ProcessProperties::ForceRefreshMemoryRegions() { _lastRegionRefreshTick=0; RefreshMemoryRegions(); }

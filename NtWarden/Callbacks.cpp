@@ -456,11 +456,17 @@ void Callbacks::PollAsyncResults() {
   if(!target.IsCurrent()) return result;
   if(!value.Resolved) value.Resolved=ResolveCallbackQuery(value.Query,value.Status,target.Remote);
   if(!value.Resolved || !target.IsCurrent()) { WakeUi(); return result; }
-  auto rows=target.Remote ? RemoteClient::GetCallbacks(value.Query) : DriverHelper::GetCallbacks(value.Query);
-  const bool ok=rows && (!target.Remote || RemoteClient::LastRequestSucceeded());
+  bool ok=false;
+  if(target.Remote) {
+   auto rows=RemoteClient::GetCallbacks(value.Query);
+   ok=rows && RemoteClient::LastRequestSucceeded();
+   if(ok) std::copy(rows,rows+200,value.Rows.begin());
+  } else {
+   auto rows=DriverHelper::GetCallbackSnapshot(value.Query,&ok);
+   if(ok) std::copy(rows.begin(),rows.end(),value.Rows.begin());
+  }
   if(!ok) { value.Status="Callback query failed; cached data retained. Use Refresh to retry."; WakeUi(); return result; }
   if(value.Status.find("Callback query failed")==0) value.Status="Symbols resolved; callbacks refreshed";
-  std::copy(rows,rows+200,value.Rows.begin());
   for(const auto& row:value.Rows) {
    if(!row.addr) break;
    IntegrityEntry entry; entry.DriverName=row.name; entry.Address=row.addr; entry.CallbackType=row.type;

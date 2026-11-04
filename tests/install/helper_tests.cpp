@@ -71,6 +71,18 @@ int main()
           "page byte-size overflow rejected");
 #ifndef BASELINE
     bool ok = false;
+    auto callbacks=DriverHelper::GetCallbackSnapshot(CALLBACK_QUERY{},&ok);
+    CHECK(ok && callbacks.size()==1 && callbacks.front().addr==0x42,"owned local callback snapshot");
+    for(int mode : {1,3,4}) {
+        callbackIoMode=mode; ok=true; callbacks=DriverHelper::GetCallbackSnapshot(CALLBACK_QUERY{},&ok);
+        CHECK(!ok && callbacks.empty(),"failed or malformed callback response is not successful empty");
+    }
+    callbackIoMode=2; callbacks=DriverHelper::GetCallbackSnapshot(CALLBACK_QUERY{},&ok);
+    CHECK(ok && callbacks.empty(),"callback zero sentinel is successful empty");
+    DriverHelper::CloseDevice(); callbackOpenFail=true;
+    callbacks=DriverHelper::GetCallbackSnapshot(CALLBACK_QUERY{},&ok);
+    CHECK(!ok && callbacks.empty(),"callback device-open failure is explicit");
+    callbackOpenFail=false; callbackIoMode=0;
     ioMode = 0;
     auto all = DriverHelper::GetModuleSnapshot(&ok);
     CHECK(ok && all.size() == 130 && all.front().ImageBase == 0x1000 && all.back().ImageBase == 0x1081 &&

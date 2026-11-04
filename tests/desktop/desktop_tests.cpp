@@ -4,6 +4,7 @@
 #include "RegistryData.h"
 #include "../../NtWarden/LolDriversDb.cpp"
 void LoggerView::AddLog(int, const char*, ...) {}
+void ConnectionChecks();
 void DiagnosticChecks();
 void ServiceViewChecks();
 void ProcessChecks();
@@ -34,6 +35,7 @@ int main() {
   ProcessChecks();
   ServiceViewChecks();
   DiagnosticChecks();
+  ConnectionChecks();
   const wchar_t text[] = L"ABhidden";
   if (RegistryData::RegDataToString(REG_SZ, reinterpret_cast<const BYTE*>(text), 4) != L"AB") throw std::runtime_error("registry preview must stop at byte count without NUL");
 

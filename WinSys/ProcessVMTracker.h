@@ -14,6 +14,7 @@ namespace WinSys {
 		~ProcessVMTracker();
 
 		bool IsValid() const;
+		bool LastEnumerationSucceeded() const;
 		const std::vector<std::shared_ptr<MemoryRegionItem>>& GetRegions() const;
 		const std::vector<std::shared_ptr<MemoryRegionItem>>& GetNewRegions() const;
 		const std::vector<std::shared_ptr<MemoryRegionItem>>& GetOldRegions() const;
