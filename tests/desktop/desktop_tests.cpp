@@ -18,7 +18,21 @@ void PropertyChecks();
 void ObjectChecks();
 void MiniFilterChecks();
 void SymbolLockChecks();
-int main() {
+void NamespaceChecks();
+int main(int argc, char** argv) {
+ if (argc > 1 && std::string(argv[1]) == "type-contention") {
+  try { SymbolLockChecks(); std::cout << "PASS type contention\n"; return 0; }
+  catch(const std::exception& error) { std::cout << "FAIL " << error.what() << "\n"; return 1; }
+ }
+ if (argc > 1 && std::string(argv[1]) == "final-review") {
+  int failures=0;
+  for (auto check : {ObjectChecks, SymbolChecks, NamespaceChecks, PropertyChecks, SymbolLockChecks}) {
+   try { check(); std::cout << "PASS final-review fixture\n"; }
+   catch(const std::exception& error) { ++failures; std::cout << "FAIL " << error.what() << "\n"; }
+  }
+  return failures ? 1 : 0;
+ }
+
  try {
   LolDriversDb::s_hashMap["abc"].Description = "original";
   auto result = LolDriversDb::LookupByHash("ABC");
@@ -32,6 +46,7 @@ int main() {
   ModuleCacheChecks();
   PropertyChecks();
   ObjectChecks();
+  NamespaceChecks();
   MiniFilterChecks();
   SymbolLockChecks();
   ProcessChecks();

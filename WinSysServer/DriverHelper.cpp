@@ -134,15 +134,15 @@ std::vector<MODULE_INFO> DriverHelper::GetCallbackSnapshot(const CALLBACK_QUERY&
 	return rows;
 }
 
-ULONG_PTR* DriverHelper::GetSSDT() {
+ULONG_PTR* DriverHelper::GetSSDT(bool* succeeded) {
 	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
+	if (succeeded) *succeeded = false;
 	ZeroMemory(ss, sizeof(ss));
-	if (!OpenDevice())
-		return ss;
-
-	DWORD bytes;
-	::DeviceIoControl(_hDevice, IOCTL_WINSYS_LIST_SSDT, nullptr, 0, &ss, sizeof(ULONG_PTR) * 500, &bytes, nullptr);
-
+	if (!OpenDevice()) return ss;
+	DWORD bytes = 0;
+	if (!::DeviceIoControl(_hDevice, IOCTL_WINSYS_LIST_SSDT, nullptr, 0, ss, sizeof(ss), &bytes, nullptr)
+		|| bytes != sizeof(ss)) { ZeroMemory(ss, sizeof(ss)); return ss; }
+	if (succeeded) *succeeded = true;
 	return ss;
 }
 
@@ -158,7 +158,8 @@ MODULE_INFO* DriverHelper::GetModules() {
 	return ee;
 }
 
-std::vector<KERNEL_PROCESS_ENTRY> DriverHelper::GetProcessObjects() {
+std::vector<KERNEL_PROCESS_ENTRY> DriverHelper::GetProcessObjects(bool* succeeded) {
+	if (succeeded) *succeeded = false;
 	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	std::vector<KERNEL_PROCESS_ENTRY> result;
 	if (!OpenDevice())
@@ -172,15 +173,16 @@ std::vector<KERNEL_PROCESS_ENTRY> DriverHelper::GetProcessObjects() {
 		nullptr, 0, buffer.data(), bufferSize, &bytes, nullptr))
 		return result;
 
-	if (bytes < sizeof(ULONG))
+	if (bytes < sizeof(ULONG) || bytes > bufferSize)
 		return result;
 
 	ULONG count = *(ULONG*)buffer.data();
-	if (count > MAX_KERNEL_PROCESSES)
-		count = MAX_KERNEL_PROCESSES;
+	if (count > MAX_KERNEL_PROCESSES || count > (bytes - sizeof(ULONG)) / sizeof(KERNEL_PROCESS_ENTRY))
+		return result;
 
 	KERNEL_PROCESS_ENTRY* entries = (KERNEL_PROCESS_ENTRY*)(buffer.data() + sizeof(ULONG));
 	result.assign(entries, entries + count);
+	if (succeeded) *succeeded = true;
 	return result;
 }
 
@@ -197,7 +199,10 @@ bool DriverHelper::CrossCheckProcesses(std::vector<BYTE>& outBuffer, DWORD& outB
 		nullptr, 0, outBuffer.data(), bufferSize, &outBytes, nullptr))
 		return false;
 
-	return outBytes >= sizeof(CROSS_CHECK_RESULT);
+	if (outBytes < sizeof(CROSS_CHECK_RESULT) || outBytes > bufferSize) return false;
+	auto header = reinterpret_cast<const CROSS_CHECK_RESULT*>(outBuffer.data());
+	return header->TotalEntries <= MAX_CROSS_CHECK_PROCESSES &&
+		header->TotalEntries <= (outBytes - sizeof(CROSS_CHECK_RESULT)) / sizeof(CROSS_CHECK_PROCESS_ENTRY);
 }
 
 bool DriverHelper::SendEprocessOffsets(const EPROCESS_OFFSETS& offsets) {
@@ -294,7 +299,6 @@ USHORT DriverHelper::GetVersion() {
 }
 
 USHORT DriverHelper::GetCurrentVersion() {
-	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	return KWINSYS_PROTOCOL_VERSION;
 }
 

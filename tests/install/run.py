@@ -22,6 +22,8 @@ for app in ["NtWarden", "WinSysServer"]:
     else:
         implementation = (ROOT / path).read_text()
         defines = ""
+    if app == "WinSysServer":
+        defines += " /DSERVER_HELPER"
     source = (ROOT / "tests/install/helper_shim.h").read_text()
     source += f'\n#include "{app}/DriverHelper.h"\n#include "NtWarden/DriverHelperCopy.h"\n'
     source += "\n".join(line for line in implementation.splitlines() if not line.lstrip().startswith("#include"))

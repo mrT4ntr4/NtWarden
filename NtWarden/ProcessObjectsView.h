@@ -16,6 +16,7 @@ public:
 	void PollAsyncResults();
 
 private:
+	void PublishProcesses(const std::vector<KERNEL_PROCESS_ENTRY>& entries);
 	void BuildToolBar();
 	void BuildTable();
 	void BuildDetailsPanel();
@@ -60,6 +61,8 @@ private:
 	std::shared_ptr<ProcessRow> _selectedProcess;
 	const ImGuiTableColumnSortSpecs* _specs = nullptr;
 	bool _loaded{ false };
+	bool _processRefreshRequested{ false };
+	std::future<TargetResult<std::vector<KERNEL_PROCESS_ENTRY>>> _processFuture;
 
 	// PDB symbol resolution (async)
 	struct PdbResult {

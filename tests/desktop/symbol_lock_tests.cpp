@@ -3,6 +3,7 @@
 #include <winhttp.h>
 #include <future>
 #include <atomic>
+#include <functional>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -59,6 +60,9 @@ static BOOL FixtureSymType(HANDLE, ULONG64, PCWSTR name, PSYMBOL_INFOW info) {
 #include "../../NtWarden/SymbolHelper.cpp"
 #undef SymbolHelper
 
+extern ULONG (*symbolTypeQuery)(DWORD64,const wchar_t*);
+void ProbeTypeSelectionAgainstDbgHelp(const std::function<void()>&);
+static LockFixtureSymbolHelper* typeInspector;
 void SymbolLockChecks() {
  std::vector<BYTE> pe(1024);
  auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(pe.data()); dos->e_magic = IMAGE_DOS_SIGNATURE; dos->e_lfanew = 0x80;
@@ -103,7 +107,11 @@ void SymbolLockChecks() {
  auto fallbackCalls = dbgCalls.load();
  auto duringFallback = std::async(std::launch::async, [&] { return inspector.GetStructSize(0x200000, L"during fallback"); });
  bool fallbackSerialized = duringFallback.wait_for(std::chrono::milliseconds(200)) != std::future_status::ready && dbgCalls.load() == fallbackCalls;
- unlockFallback.set_value(); bool loaded = loading.get(); auto size = inspection.get(); auto fallbackSize = duringFallback.get();
+ typeInspector=&inspector;
+ symbolTypeQuery=+[](DWORD64 base,const wchar_t* name) { return typeInspector->GetStructSize(base,name); };
+ ProbeTypeSelectionAgainstDbgHelp([&] { unlockFallback.set_value(); });
+ symbolTypeQuery=nullptr; typeInspector=nullptr;
+ bool loaded = loading.get(); auto size = inspection.get(); auto fallbackSize = duringFallback.get();
  if (!responsive || size != 64) throw std::runtime_error("gated PDB download must not block another helper's DbgHelp query");
  if (!fallbackSerialized || fallbackSize != 64) throw std::runtime_error("fallback symbol load must retain DbgHelp serialization");
  if (!loaded || module.Loading || !module.SymbolsLoaded) throw std::runtime_error("symbol fallback must complete after download gate release");

@@ -25,12 +25,14 @@ namespace WinSys {
 	class KernelModuleTracker final {
 	public:
 		uint32_t EnumModules();
+		bool LastEnumerationSucceeded() const { return _succeeded; }
 
 		const std::vector<std::shared_ptr<KernelModuleInfo>>& GetModules() const;
 		const std::vector<std::shared_ptr<KernelModuleInfo>>& GetNewModules() const;
 		const std::vector<std::shared_ptr<KernelModuleInfo>>& GetUnloadModules() const;
 
 	private:
+		bool _succeeded{ false };
 		std::vector<std::shared_ptr<KernelModuleInfo>> _modules, _newModules, _unloadModules;
 		const std::unordered_map<void*, std::shared_ptr<KernelModuleInfo>> _moduleMap;
 	};

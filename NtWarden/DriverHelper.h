@@ -18,15 +18,15 @@ struct DriverHelper abstract final {
 
 	static MODULE_INFO* GetCallbacks(const CALLBACK_QUERY& query);
 	static std::vector<MODULE_INFO> GetCallbackSnapshot(const CALLBACK_QUERY& query,bool* succeeded=nullptr);
-	static ULONG_PTR* GetSSDT();
+	static ULONG_PTR* GetSSDT(bool* succeeded = nullptr);
 	static MODULE_INFO* GetModules();
-	static std::vector<KERNEL_PROCESS_ENTRY> GetProcessObjects();
+	static std::vector<KERNEL_PROCESS_ENTRY> GetProcessObjects(bool* succeeded = nullptr);
 	static bool SendEprocessOffsets(const EPROCESS_OFFSETS& offsets);
 	struct CrossCheckResult {
 		CROSS_CHECK_RESULT header;
 		std::vector<CROSS_CHECK_PROCESS_ENTRY> entries;
 	};
-	static CrossCheckResult CrossCheckProcesses();
+	static CrossCheckResult CrossCheckProcesses(bool* succeeded = nullptr);
 	static std::vector<KERNEL_MODULE_ENTRY> GetModuleSnapshot(bool* succeeded = nullptr);
 	static bool CreateModuleSnapshot(unsigned long& count);
 	static bool QueryModulePage(unsigned long startIndex, unsigned long count, KERNEL_MODULE_ENTRY* entries, unsigned long& returnedCount);

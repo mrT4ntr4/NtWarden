@@ -84,8 +84,10 @@ TargetResult<KernelHooksView::ScanResult> KernelHooksView::RefreshAsync(TargetTo
 	bool ok = false;
 	auto services = EnumNtServices(remote, ok);
 	if (!ok || !target.IsCurrent()) return query;
-	auto table = remote ? RemoteClient::GetSSDT() : DriverHelper::GetSSDT();
-	if (!table || (remote && !RemoteClient::LastRequestSucceeded()) || !target.IsCurrent()) return query;
+	bool tableOk = false;
+	auto table = remote ? RemoteClient::GetSSDT() : DriverHelper::GetSSDT(&tableOk);
+	if (remote) tableOk = RemoteClient::LastRequestSucceeded();
+	if (!table || !tableOk || !target.IsCurrent()) return query;
 
 	bool snapshotOk = false;
 	auto modules = remote ? RemoteClient::GetModuleSnapshot() : DriverHelper::GetModuleSnapshot(&snapshotOk);

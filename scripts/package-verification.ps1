@@ -17,19 +17,24 @@ if (Test-Path -LiteralPath $scratch) {
     New-Item -ItemType Directory -Force "$Destination\evidence-sdd" | Out-Null
     Get-ChildItem -LiteralPath $scratch -Force | Copy-Item -Destination "$Destination\evidence-sdd" -Recurse -Force
 }
-$commit = (& git -C $repo rev-parse HEAD).Trim()
+$commit = & git -C $repo rev-parse HEAD
 if ($LASTEXITCODE) { throw 'Cannot capture source commit' }
+$commit = $commit.Trim()
 $status = @(& git -C $repo status --porcelain=v1 --untracked-files=all)
 if ($LASTEXITCODE) { throw 'Cannot capture source status' }
-& git -C $repo diff --binary | Set-Content "$Destination\source-working-tree.patch"
+& git -C $repo diff --binary "--output=$Destination\source-working-tree.patch" HEAD
 if ($LASTEXITCODE) { throw 'Cannot capture source diff' }
-$sourceFiles = @(@(& git -C $repo diff --name-only) + @(& git -C $repo ls-files --others --exclude-standard) | Sort-Object -Unique | ForEach-Object {
+$trackedFiles = @(& git -C $repo diff --name-only HEAD)
+if ($LASTEXITCODE) { throw 'Cannot capture tracked source paths' }
+$untrackedFiles = @(& git -C $repo ls-files --others --exclude-standard)
+if ($LASTEXITCODE) { throw 'Cannot capture untracked source paths' }
+$sourceFiles = @($trackedFiles + $untrackedFiles | Sort-Object -Unique | ForEach-Object {
     $path = Join-Path $repo $_
     if (Test-Path -LiteralPath $path -PathType Leaf) {
         [ordered]@{ Path=$_; Sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
     }
 })
-foreach ($path in @(& git -C $repo ls-files --others --exclude-standard)) {
+foreach ($path in $untrackedFiles) {
     $target = Join-Path "$Destination\source-untracked" $path
     New-Item -ItemType Directory -Force (Split-Path $target -Parent) | Out-Null
     Copy-Item -LiteralPath (Join-Path $repo $path) -Destination $target -Force

@@ -35,9 +35,11 @@ needed. Compiler warnings remain visible.
 
 The solution rebuild includes GUI, WinSys library, server and unsigned driver,
 with Release symbols. Signing and Inf2Cat are off. `tests/run.ps1` always builds
-and executes all seven suites sequentially: driver/install user-mode shims,
+and executes the package source-capture preflight and all seven native suites sequentially: driver/install user-mode shims,
 collectors standard/extended layouts, analysis production compilation and
 fixtures, remote client/server, desktop ownership, and performance policy tests.
+The package preflight has its own retained log/result and a nonzero exit fails
+the consolidated command and PR verification.
 No suite loads/installs the real driver or invokes a real host collector. Remote
 fixtures use loopback sockets. Per-suite `-SkipBuild` is only an explicit local
 debug option; CI does not use it. The aggregate retains every exit code/log and
@@ -55,6 +57,10 @@ PDBs, GUI assets, SHA256 manifest and source commit/dirty status. When SDD scrat
 exists, its original baseline and task/review evidence are copied unchanged to
 the destination before cleanup. Keep test/build logs alongside the manifest.
 Dirty builds are identified as such; they are not artifacts of a later commit.
+Tracked source capture compares against HEAD, including staged and unstaged
+changes; untracked source is copied separately. The isolated reconstruction and
+Git failure fixture can be run with `pwsh -NoProfile -File tests/package/run.ps1`.
+It creates temporary repositories only under `artifacts/package-regressions`.
 
 # Later manual unchanged-VM measurements
 

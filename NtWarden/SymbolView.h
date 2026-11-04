@@ -26,6 +26,8 @@ public:
 
 private:
 	void RefreshModules(SymbolScope scope);
+	void StartModuleRefresh();
+	void StartTypeInspection();
 	void LoadSymbolsAsync(int moduleIndex);
 	void BuildModulePane();
 	void BuildSymbolsPane();
@@ -37,7 +39,7 @@ private:
 
 private:
 	WindowsBuildInfo _buildInfo;
-	std::unique_ptr<SymbolHelper> _symbolHelper;
+	std::shared_ptr<SymbolHelper> _symbolHelper;
 	SymbolScope _activeScope{ SymbolScope::Kernel };
 
 	std::vector<LoadedModuleInfo> _modules;
@@ -54,12 +56,34 @@ private:
 	char _memberFilter[128]{};
 
 	struct LoadResult {
+		std::shared_ptr<SymbolHelper> Helper;
 		LoadedModuleInfo Module;
 		std::vector<SymbolEntry> Symbols, Types;
 		TargetToken Target;
 		uint64_t Revision{};
 		int Index{};
 	};
+	struct ModuleResult {
+		TargetToken Target;
+		uint64_t Revision{};
+		SymbolScope Scope{};
+		std::vector<LoadedModuleInfo> Modules;
+		bool Succeeded{};
+	};
+	static ModuleResult CollectModules(TargetToken target, uint64_t revision, SymbolScope scope);
+	struct TypeResult {
+		TargetToken Target;
+		uint64_t Revision{}, Selection{};
+		int Index{};
+		std::wstring Name;
+		ULONG Size{};
+		std::vector<TypeMemberEntry> Members;
+	};
+	std::future<ModuleResult> _moduleFuture;
+	std::future<TypeResult> _typeFuture;
+	std::unordered_map<int, std::unordered_map<std::wstring, ULONG>> _typeSizes;
+	bool _moduleRefreshRequested{}, _typeInspectionRequested{};
+	uint64_t _typeSelection{};
 	uint64_t _revision{};
 	std::future<LoadResult> _loadFuture;
 	std::mutex _mutex;

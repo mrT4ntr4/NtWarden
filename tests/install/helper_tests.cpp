@@ -70,7 +70,39 @@ int main()
     CHECK(!DriverHelper::QueryModulePage(0, MAXDWORD, overflowEntries, returned) && returned == 0,
           "page byte-size overflow rejected");
 #ifndef BASELINE
+    std::promise<void> entered, release;
+    ioctlEntered=&entered; ioctlGate=release.get_future().share();
+    auto blocked=std::async(std::launch::async, [] { DriverHelper::GetSSDT(); });
+    entered.get_future().wait();
+    auto version=std::async(std::launch::async, [] { return DriverHelper::GetCurrentVersion(); });
+    bool immediate=version.wait_for(std::chrono::milliseconds(200))==std::future_status::ready;
+    release.set_value(); blocked.get(); version.get(); ioctlEntered=nullptr;
+    CHECK(immediate,"immutable version getter never waits for blocked IOCTL");
+    collectionMode=3;
+    CHECK(DriverHelper::GetProcessObjects().empty(),"short process object payload is rejected");
+    collectionMode=0;
     bool ok = false;
+    for(int mode : {0,1,2,3,4,5}) {
+        collectionMode=mode;
+        auto table=DriverHelper::GetSSDT(&ok);
+        CHECK(ok==(mode==0 || mode==2 || mode==5),"SSDT exact fixed output validation");
+        auto objects=DriverHelper::GetProcessObjects(&ok);
+        CHECK(ok==(mode==0 || mode==2) && objects.size()==(mode==0 ? 1u : 0u),"process producer success/failure/valid empty outcome");
+#ifdef SERVER_HELPER
+        std::vector<BYTE> cross; DWORD crossBytes=0;
+        ok=DriverHelper::CrossCheckProcesses(cross,crossBytes);
+#else
+        auto cross=DriverHelper::CrossCheckProcesses(&ok);
+#endif
+        CHECK(ok==(mode==0 || mode==2),"cross-check producer success/failure/valid empty outcome");
+    }
+    DriverHelper::CloseDevice(); callbackOpenFail=true;
+    DriverHelper::GetSSDT(&ok); CHECK(!ok,"SSDT device-open failure");
+    DriverHelper::GetProcessObjects(&ok); CHECK(!ok,"process-object device-open failure");
+#ifndef SERVER_HELPER
+    DriverHelper::CrossCheckProcesses(&ok); CHECK(!ok,"cross-check device-open failure");
+#endif
+    callbackOpenFail=false; collectionMode=0;
     auto callbacks=DriverHelper::GetCallbackSnapshot(CALLBACK_QUERY{},&ok);
     CHECK(ok && callbacks.size()==1 && callbacks.front().addr==0x42,"owned local callback snapshot");
     for(int mode : {1,3,4}) {

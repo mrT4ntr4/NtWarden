@@ -825,7 +825,9 @@ void ServerHandler::HandleSSDT(SOCKET sock) {
 		return;
 	}
 
-	ULONG_PTR* ssdt = DriverHelper::GetSSDT();
+	bool succeeded = false;
+	ULONG_PTR* ssdt = DriverHelper::GetSSDT(&succeeded);
+	if (!succeeded) { SendResponse(sock, MSG_RESP_SSDT, WINSYS_STATUS_ERROR, nullptr, 0); return; }
 	SendResponse(sock, MSG_RESP_SSDT, WINSYS_STATUS_OK, ssdt, sizeof(ULONG_PTR) * 500);
 }
 
@@ -845,7 +847,9 @@ void ServerHandler::HandleProcessObjects(SOCKET sock) {
 		return;
 	}
 
-	auto objects = DriverHelper::GetProcessObjects();
+	bool succeeded = false;
+	auto objects = DriverHelper::GetProcessObjects(&succeeded);
+	if (!succeeded) { SendResponse(sock, MSG_RESP_PROCESS_OBJECTS, WINSYS_STATUS_ERROR, nullptr, 0); return; }
 	uint32_t dataSize = (uint32_t)(objects.size() * sizeof(KERNEL_PROCESS_ENTRY));
 	SendResponse(sock, MSG_RESP_PROCESS_OBJECTS, WINSYS_STATUS_OK, objects.data(), dataSize);
 }

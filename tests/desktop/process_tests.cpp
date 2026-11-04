@@ -50,15 +50,15 @@ void ProcessChecks() {
  SetDesktopRemoteMode(true);
  // Closed property and retired-property futures must drain from the view pump.
  auto props=std::make_shared<ProcessProperties>("closed",low); props->WindowOpen=false;
- std::promise<std::vector<ProcessProperties::HandleEntry>> handles; props->_handleFuture=handles.get_future(); props->_handleRefreshPending=true;
- view._processProperties[low->Key]=props; handles.set_value({{}}); view.PollAsyncResults();
+ std::promise<TargetResult<std::vector<ProcessProperties::HandleEntry>>> handles; props->_handleFuture=handles.get_future(); props->_handleRefreshPending=true;
+ view._processProperties[low->Key]=props; handles.set_value({TargetToken::Capture(),{{}},true}); view.PollAsyncResults();
  if(!view._processProperties.empty() || props->HasPendingAsync()) throw std::runtime_error("closed child must drain without tab rendering");
   auto dead=std::make_shared<WinSys::ProcessInfo>(); dead->Key={99,99}; dead->Id=99;
  view.GetProcessInfoEx(dead.get()); auto closedDead=std::make_shared<ProcessProperties>("dead",dead); closedDead->WindowOpen=false;
  view._processProperties[dead->Key]=closedDead; view.PollAsyncResults();
  if(view._processesEx.count(dead->Key)) throw std::runtime_error("metadata owned only by closed dead-process windows must be released");
  auto retired=std::make_shared<ProcessProperties>("retired",high);
- std::promise<std::vector<ProcessProperties::HandleEntry>> old; retired->_handleFuture=old.get_future(); retired->_handleRefreshPending=true;
+ std::promise<TargetResult<std::vector<ProcessProperties::HandleEntry>>> old; retired->_handleFuture=old.get_future(); retired->_handleRefreshPending=true;
  view._processProperties[high->Key]=retired;
  auto analysis=std::make_shared<ProcessesView::ProcessSecurityWindow>("retired-analysis",high);
  analysis->View.SetTargetPid(high->Id);
@@ -66,7 +66,7 @@ void ProcessChecks() {
  analysis->View._unbackedFuture=scan.get_future(); analysis->View._unbackedScanning=true;
  analysis->View._unbackedGeneration=analysis->View._generation;
  view._processSecurityWindows[high->Key]=analysis;
- AdvanceDesktopEpoch(); view.ResetForTargetChange(); old.set_value({{}}); scan.set_value({{}}); view.PollAsyncResults();
+ AdvanceDesktopEpoch(); view.ResetForTargetChange(); old.set_value({TargetToken::Capture(),{{}},true}); scan.set_value({{}}); view.PollAsyncResults();
  if(!view._retiredSecurityWindows.empty() || !analysis->View._unbackedMem.empty() || analysis->View.HasPendingAsync()) throw std::runtime_error("retired analysis must drain and discard stale evidence");
  if(!view._retiredProperties.empty() || !retired->GetHandles().empty()) throw std::runtime_error("retired child must drain and discard stale results");
 }

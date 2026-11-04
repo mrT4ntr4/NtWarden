@@ -155,7 +155,8 @@ std::vector<MODULE_INFO> DriverHelper::GetCallbackSnapshot(const CALLBACK_QUERY&
  if(!collectionSucceeded || callbackEmpty) return {};
  std::vector<MODULE_INFO> rows(1); rows[0].addr=0x1234; return rows;
 }
-ULONG_PTR *DriverHelper::GetSSDT() {
+ULONG_PTR *DriverHelper::GetSSDT(bool* ok) {
+	if(ok) *ok=collectionSucceeded;
 	static ULONG_PTR v[500]{};
 	return v;
 }
@@ -163,7 +164,8 @@ MODULE_INFO *DriverHelper::GetModules() {
 	static MODULE_INFO v[200]{};
 	return v;
 }
-std::vector<KERNEL_PROCESS_ENTRY> DriverHelper::GetProcessObjects() {
+std::vector<KERNEL_PROCESS_ENTRY> DriverHelper::GetProcessObjects(bool* ok) {
+	if(ok) *ok=collectionSucceeded;
 	return {};
 }
 bool DriverHelper::SendEprocessOffsets(const EPROCESS_OFFSETS &) {
@@ -405,6 +407,14 @@ int main() {
  {snapshotEmpty=true;HandlerPeer peer(handler);peer.Query(MSG_REQ_MODULE_SNAPSHOT,nullptr,0,response,bytes);unsigned long count=99;if(bytes.size()==sizeof(count))memcpy(&count,bytes.data(),sizeof(count));Check(response.Status==0&&count==0,"successful empty server snapshot remains success");snapshotEmpty=false;}
  {HandlerPeer peer(handler);peer.Query(MSG_REQ_MODULE_SNAPSHOT,nullptr,0,response,bytes);}
  {HandlerPeer peer(handler);MODULE_PAGE_REQUEST req{0,1};peer.Query(MSG_REQ_MODULE_PAGES,&req,sizeof(req),response,bytes);Check(response.Status==WINSYS_STATUS_ERROR,"disconnect clears an unreleased snapshot");}
+    for(bool ok : {true,false}) {
+        collectionSucceeded=ok;
+        HandlerPeer peer(handler);
+        peer.Query(MSG_REQ_SSDT,nullptr,0,response,bytes);
+        Check(response.Status==(ok ? WINSYS_STATUS_OK : WINSYS_STATUS_ERROR) && bytes.size()==(ok ? sizeof(ULONG_PTR)*500 : 0),"SSDT failure status and successful fixed wire layout");
+        peer.Query(MSG_REQ_PROCESS_OBJECTS,nullptr,0,response,bytes);
+        Check(response.Status==(ok ? WINSYS_STATUS_OK : WINSYS_STATUS_ERROR) && bytes.empty(),"process-object error distinct from valid empty success");
+    }
 	printf("%d failures\n", failures);
 	return failures ? 1 : 0;
 }

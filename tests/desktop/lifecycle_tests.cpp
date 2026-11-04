@@ -7,13 +7,27 @@
 #include "NdisView.h"
 #undef private
 #include "../../NtWarden/IrpDispatchView.cpp"
+static HMODULE FixtureHooksNtdll(LPCWSTR) {
+ static std::vector<BYTE> image(2048);
+ auto dos=reinterpret_cast<PIMAGE_DOS_HEADER>(image.data()); dos->e_magic=IMAGE_DOS_SIGNATURE; dos->e_lfanew=128;
+ auto nt=reinterpret_cast<PIMAGE_NT_HEADERS>(image.data()+128); nt->Signature=IMAGE_NT_SIGNATURE; nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress=512;
+ auto exp=reinterpret_cast<PIMAGE_EXPORT_DIRECTORY>(image.data()+512); exp->NumberOfNames=1; exp->AddressOfFunctions=600; exp->AddressOfNames=604; exp->AddressOfNameOrdinals=608;
+ *reinterpret_cast<DWORD*>(image.data()+600)=700; *reinterpret_cast<DWORD*>(image.data()+604)=650; *reinterpret_cast<WORD*>(image.data()+608)=0;
+ memcpy(image.data()+650,"ZwFixture",10); image[700]=0xB8; *reinterpret_cast<DWORD*>(image.data()+701)=0;
+ return reinterpret_cast<HMODULE>(image.data());
+}
+#define GetModuleHandleW FixtureHooksNtdll
 #include "../../NtWarden/KernelHooksView.cpp"
+#undef GetModuleHandleW
 #include "../../NtWarden/NdisView.cpp"
 
 void AdvanceDesktopEpoch();
 void SetDesktopRequestSuccess(bool);
 std::vector<AdapterInfoNet> RemoteClient::GetAdapters() { return {}; }
-std::vector<KERNEL_MODULE_ENTRY> RemoteClient::GetModuleSnapshot() { return {}; }
+std::promise<void>* moduleEntered;
+std::shared_future<void> moduleGate;
+std::vector<KERNEL_MODULE_ENTRY> moduleRows;
+std::vector<KERNEL_MODULE_ENTRY> RemoteClient::GetModuleSnapshot() { if(moduleEntered) { moduleEntered->set_value(); moduleGate.wait(); } return moduleRows; }
 unsigned long long* RemoteClient::GetSSDT() { return nullptr; }
 bool RemoteClient::GetIrpDispatch(const std::string&, IRP_DISPATCH_RESULT&) { return false; }
 std::vector<NtdllFunctionNet> RemoteClient::GetNtdllFunctions() { return {}; }
@@ -21,6 +35,8 @@ std::vector<NtdllFunctionNet> RemoteClient::GetNtdllFunctions() { return {}; }
 template<class T> static std::future<T> Ready(T value) {
  std::promise<T> promise; promise.set_value(std::move(value)); return promise.get_future();
 }
+void SetDesktopRemoteMode(bool);
+void SetInspectionProducerFixture(int);
 void LifecycleChecks() {
  NdisView adapters;
  adapters._adapters.emplace_back();
@@ -54,6 +70,13 @@ void LifecycleChecks() {
  irp.PollAsyncResults();
  if (irp._loading || irp._queryFuture.valid()) throw std::runtime_error("exceptional IRP query must drain without leaving loading set");
 
+ SetDesktopRemoteMode(false);
+ KernelHooksView actualHooks;
+ SetInspectionProducerFixture(0); actualHooks.Refresh(); actualHooks._scanFuture.wait(); actualHooks.PollAsyncResults();
+ if(actualHooks._entries.size()!=1 || actualHooks._entries[0].Address!=0x1234) throw std::runtime_error("actual SSDT producer must feed hook consumer");
+ SetInspectionProducerFixture(1); actualHooks.Refresh(); actualHooks._scanFuture.wait(); actualHooks.PollAsyncResults();
+ if(actualHooks._entries.size()!=1 || actualHooks._entries[0].Address!=0x1234) throw std::runtime_error("actual failed SSDT must retain evidence, not publish zero-address suspicious entries");
+ SetInspectionProducerFixture(0); SetDesktopRemoteMode(true);
  KernelHooksView hooks;
  hooks._entries.emplace_back(); hooks._loaded = true; hooks._loading = true;
  hooks._scanFuture = Ready(TargetResult<KernelHooksView::ScanResult>{TargetToken::Capture(), {}, false});

@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "ViewResult.h"
 #include "ProcessProperties.h"
 #include "Processes.h"
 #include "ProcessIdentity.h"
@@ -353,34 +354,42 @@ void ProcessProperties::ClassifyHandleSecurity(HandleEntry& he) {
 	}
 }
 
-std::vector<ProcessProperties::HandleEntry> ProcessProperties::EnumHandlesAsync(uint32_t pid, int64_t createTime) {
-	std::vector<HandleEntry> results;
+TargetResult<std::vector<ProcessProperties::HandleEntry>> ProcessProperties::EnumHandlesAsync(TargetToken target, uint32_t pid, int64_t createTime) {
+	TargetResult<std::vector<HandleEntry>> query{ target };
+	auto& results = query.Value;
+	if (!target.IsCurrent()) return query;
 
 	static auto ntQueryObj = (NtQueryObject_t)::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtQueryObject");
 	static auto ntDupObj = (NtDuplicateObject_t)::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtDuplicateObject");
 	if (!ntQueryObj || !ntDupObj)
-		return results;
+		return query;
 
 	ULONG size = 1 << 20;
 	std::vector<BYTE> buffer;
+	bool queried = false;
 	for (int i = 0; i < 8; i++) {
 		buffer.resize(size);
 		ULONG returnLength = 0;
 		auto status = ::NtQuerySystemInformation(SystemExtendedHandleInformationClass,
 			buffer.data(), size, &returnLength);
-		if (NT_SUCCESS(status)) { buffer.resize(returnLength ? returnLength : size); break; }
+		if (NT_SUCCESS(status)) {
+			if (returnLength < offsetof(SYSTEM_HANDLE_INFORMATION_EX, Handles) || returnLength > size) return query;
+			buffer.resize(returnLength); queried = true; break;
+		}
 		if (status != STATUS_INFO_LENGTH_MISMATCH && status != STATUS_BUFFER_TOO_SMALL) { buffer.clear(); break; }
+		if (returnLength > MAXDWORD - 4096 || (!returnLength && size > MAXDWORD / 2)) return query;
 		size = returnLength ? returnLength + 4096 : size * 2;
 	}
-	if (buffer.empty())
-		return results;
+	if (!queried || buffer.size() < offsetof(SYSTEM_HANDLE_INFORMATION_EX, Handles))
+		return query;
 
 	auto info = reinterpret_cast<PSYSTEM_HANDLE_INFORMATION_EX>(buffer.data());
+	if (info->NumberOfHandles > (buffer.size() - offsetof(SYSTEM_HANDLE_INFORMATION_EX, Handles)) / sizeof(SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX)) return query;
 
 	HANDLE hProcess = ::OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
 	if (!hProcess)
-		return results;
-	if (!MatchesProcessIdentity(hProcess, createTime)) { ::CloseHandle(hProcess); return results; }
+		return query;
+	if (!MatchesProcessIdentity(hProcess, createTime)) { ::CloseHandle(hProcess); return query; }
 
 	std::unordered_map<USHORT, std::string> typeCache;
 
@@ -450,14 +459,15 @@ std::vector<ProcessProperties::HandleEntry> ProcessProperties::EnumHandlesAsync(
 	});
 
 	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu handles for PID %u", results.size(), pid);
-	return results;
+	query.Succeeded = true;
+	return query;
 }
 
 void ProcessProperties::RefreshHandles() {
 	if (_handleRefreshPending && _handleFuture.valid() &&
 		_handleFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		auto handles = _handleFuture.get();
-		if (_valid && _target.IsCurrent()) _handles = std::move(handles);
+		auto result = ConsumeViewResult(_handleFuture, "Process handles");
+		if (_valid && result.CanPublish()) _handles = std::move(result.Value);
 		_handleRefreshPending = false;
 		_lastHandleRefreshTick = ::GetTickCount64();
 	}
@@ -468,11 +478,10 @@ void ProcessProperties::ForceRefreshHandles() {
 	if (_handleRefreshPending || !_valid || _target.Remote || !_target.IsCurrent())
 		return;
 
-	_handles.clear();
 	_handleRefreshPending = true;
 	_lastHandleRefreshTick = 0;
 	auto pid = _pi->Id;
-	_handleFuture = std::async(std::launch::async, EnumHandlesAsync, pid, _pi->CreateTime);
+	_handleFuture = std::async(std::launch::async, EnumHandlesAsync, _target, pid, _pi->CreateTime);
 }
 
 const std::vector<ProcessProperties::HandleEntry>& ProcessProperties::GetHandles() const {

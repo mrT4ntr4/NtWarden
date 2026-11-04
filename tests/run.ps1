@@ -7,9 +7,11 @@ $BuildToolchain | ConvertTo-Json | Set-Content "$LogDirectory\toolchain.json"
 $results = @()
 Push-Location $RepoRoot
 try {
-    foreach ($suite in @('driver','install','collectors','analysis','remote','desktop','performance')) {
+    foreach ($suite in @('package','driver','install','collectors','analysis','remote','desktop','performance')) {
         $log = Join-Path $LogDirectory "$suite.log"
-        & pwsh -NoProfile -File "$PSScriptRoot\$suite\run.ps1" 2>&1 | Tee-Object -FilePath $log
+        $suiteArguments = @()
+        if ($suite -eq 'package') { $suiteArguments = @('-ArtifactDirectory', (Join-Path $LogDirectory 'package-fixtures')) }
+        & pwsh -NoProfile -File "$PSScriptRoot\$suite\run.ps1" @suiteArguments 2>&1 | Tee-Object -FilePath $log
         $code = $LASTEXITCODE
         "EXIT_CODE=$code" | Tee-Object -FilePath $log -Append
         $results += [pscustomobject]@{ Suite=$suite; ExitCode=$code; Log=$log }

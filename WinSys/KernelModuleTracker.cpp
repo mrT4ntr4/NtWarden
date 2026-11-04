@@ -4,10 +4,12 @@
 using namespace WinSys;
 
 uint32_t WinSys::KernelModuleTracker::EnumModules() {
+	_succeeded = false;
 	_modules.clear();
 	DWORD size = 1 << 18;
 	wil::unique_virtualalloc_ptr<> buffer(::VirtualAlloc(nullptr, size,MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
 
+	if (!buffer) return 0;
 	PVOID SystemRangeStart = 0;
 	NtQuerySystemInformation(SystemRangeStartInformation,
 		&SystemRangeStart,
@@ -80,6 +82,7 @@ uint32_t WinSys::KernelModuleTracker::EnumModules() {
 		p = (RTL_PROCESS_MODULE_INFORMATION_EX*)((BYTE*)p + p->NextOffset);
 	}
 
+	_succeeded = true;
 	return uint32_t(_modules.size());
 }
 

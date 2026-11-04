@@ -49,7 +49,7 @@ public:
 	bool IsHandleRefreshPending() const;
 
 private:
-	static std::vector<HandleEntry> EnumHandlesAsync(uint32_t pid, int64_t createTime);
+	static TargetResult<std::vector<HandleEntry>> EnumHandlesAsync(TargetToken target, uint32_t pid, int64_t createTime);
 	static void ClassifyHandleSecurity(HandleEntry& he);
 
 	TargetToken _target{ TargetToken::Capture() };
@@ -63,7 +63,7 @@ private:
 	static TargetResult<std::vector<DllEntry>> CollectModules(TargetToken target,std::shared_ptr<const WinSys::ProcessInfo> process);
 	std::vector<DllEntry> _modules;
 	std::vector<HandleEntry> _handles;
-	std::future<std::vector<HandleEntry>> _handleFuture;
+	std::future<TargetResult<std::vector<HandleEntry>>> _handleFuture;
 	bool _handleRefreshPending{ false };
 	ULONGLONG _lastRegionRefreshTick{ 0 };
 	ULONGLONG _lastModuleRefreshTick{ 0 };

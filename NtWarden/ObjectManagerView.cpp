@@ -167,8 +167,9 @@ namespace {
 		std::wstring queryPath(path);
 		::RtlInitUnicodeString(&name, queryPath.c_str());
 		InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
-		if (!NT_SUCCESS(::NtOpenDirectoryObject(directory.addressof(), DIRECTORY_QUERY, &attributes)))
-			return entries;
+		if (!NT_SUCCESS(::NtOpenDirectoryObject(directory.addressof(), DIRECTORY_QUERY, &attributes))) {
+			succeeded = false; return entries;
+		}
 
 		std::vector<BYTE> buffer(1 << 14);
 		bool restart = true;
@@ -184,8 +185,8 @@ namespace {
 				restart,
 				&context,
 				&returnLength);
-			if (!NT_SUCCESS(status))
-				break;
+			if (status == STATUS_NO_MORE_ENTRIES) break;
+			if (!NT_SUCCESS(status)) { succeeded = false; return {}; }
 
 			restart = false;
 			auto* info = reinterpret_cast<POBJECT_DIRECTORY_INFORMATION_LOCAL>(buffer.data());

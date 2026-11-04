@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <future>
+#include <chrono>
 #include <stdio.h>
 #include <string>
 #include <thread>
@@ -15,6 +17,9 @@
 static std::wstring sandbox;
 static bool failRead = false, shortWrite = false;
 static int callbackIoMode=0;
+static int collectionMode=0;
+static std::shared_future<void> ioctlGate;
+static std::promise<void>* ioctlEntered=nullptr;
 static bool callbackOpenFail=false;
 UINT TestSystemDirectory(LPWSTR path, UINT n)
 {
@@ -69,6 +74,22 @@ static std::atomic<int> activeSnapshots{0}, interleavings{0};
 BOOL TestDeviceIoControl(HANDLE, DWORD code, LPVOID in, DWORD, LPVOID out, DWORD outSize, LPDWORD bytes, LPOVERLAPPED)
 {
     *bytes = 0;
+    if(code==IOCTL_WINSYS_LIST_SSDT || code==IOCTL_WINSYS_ENUM_PROCESS_OBJECTS || code==IOCTL_WINSYS_CROSS_CHECK_PROCESSES) {
+        if(ioctlEntered) { ioctlEntered->set_value(); ioctlGate.wait(); }
+        if(collectionMode==1) return FALSE;
+        memset(out,0,outSize);
+        if(code==IOCTL_WINSYS_LIST_SSDT) {
+            static_cast<ULONG_PTR*>(out)[0]=0x1234;
+            *bytes=collectionMode==3 ? sizeof(ULONG_PTR)-1 : collectionMode==4 ? outSize+1 : outSize;
+        } else if(code==IOCTL_WINSYS_ENUM_PROCESS_OBJECTS) {
+            *static_cast<ULONG*>(out)=collectionMode==2 ? 0 : collectionMode==5 ? MAX_KERNEL_PROCESSES+1 : 1;
+            *bytes=collectionMode==3 ? sizeof(ULONG) : collectionMode==4 ? outSize+1 : sizeof(ULONG)+(*static_cast<ULONG*>(out))*sizeof(KERNEL_PROCESS_ENTRY);
+        } else {
+            auto header=static_cast<CROSS_CHECK_RESULT*>(out); header->TotalEntries=collectionMode==2 ? 0 : collectionMode==5 ? MAX_CROSS_CHECK_PROCESSES+1 : 1;
+            *bytes=collectionMode==3 ? sizeof(CROSS_CHECK_RESULT)-1 : collectionMode==4 ? outSize+1 : sizeof(CROSS_CHECK_RESULT)+header->TotalEntries*sizeof(CROSS_CHECK_PROCESS_ENTRY);
+        }
+        return TRUE;
+    }
     if(code==IOCTL_WINSYS_LIST_CALLBACKS) {
         if(callbackIoMode==1) { SetLastError(ERROR_GEN_FAILURE); return FALSE; }
         memset(out,0,outSize);
@@ -104,6 +125,22 @@ BOOL TestDeviceIoControl(HANDLE, DWORD code, LPVOID in, DWORD, LPVOID out, DWORD
             *bytes -= 1;
         if (ioMode == 4)
             *bytes = 0;
+    if(code==IOCTL_WINSYS_LIST_SSDT || code==IOCTL_WINSYS_ENUM_PROCESS_OBJECTS || code==IOCTL_WINSYS_CROSS_CHECK_PROCESSES) {
+        if(ioctlEntered) { ioctlEntered->set_value(); ioctlGate.wait(); }
+        if(collectionMode==1) return FALSE;
+        memset(out,0,outSize);
+        if(code==IOCTL_WINSYS_LIST_SSDT) {
+            static_cast<ULONG_PTR*>(out)[0]=0x1234;
+            *bytes=collectionMode==3 ? sizeof(ULONG_PTR)-1 : collectionMode==4 ? outSize+1 : outSize;
+        } else if(code==IOCTL_WINSYS_ENUM_PROCESS_OBJECTS) {
+            *static_cast<ULONG*>(out)=collectionMode==2 ? 0 : collectionMode==5 ? MAX_KERNEL_PROCESSES+1 : 1;
+            *bytes=collectionMode==3 ? sizeof(ULONG) : collectionMode==4 ? outSize+1 : sizeof(ULONG)+(*static_cast<ULONG*>(out))*sizeof(KERNEL_PROCESS_ENTRY);
+        } else {
+            auto header=static_cast<CROSS_CHECK_RESULT*>(out); header->TotalEntries=collectionMode==2 ? 0 : collectionMode==5 ? MAX_CROSS_CHECK_PROCESSES+1 : 1;
+            *bytes=collectionMode==3 ? sizeof(CROSS_CHECK_RESULT)-1 : collectionMode==4 ? outSize+1 : sizeof(CROSS_CHECK_RESULT)+header->TotalEntries*sizeof(CROSS_CHECK_PROCESS_ENTRY);
+        }
+        return TRUE;
+    }
         Sleep(1);
         return TRUE;
     }

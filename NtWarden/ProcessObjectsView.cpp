@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "ViewResult.h"
 #include "imgui.h"
 #include "ProcessObjectsView.h"
 #include <algorithm>
@@ -226,10 +227,12 @@ void ProcessObjectsView::ResolveEprocessOffsets() {
 }
 
 void ProcessObjectsView::RefreshProcesses() {
-	auto target = TargetToken::Capture();
-	auto entries = target.Remote ? RemoteClient::GetProcessObjects() : DriverHelper::GetProcessObjects();
-	const bool ok = !target.Remote || RemoteClient::LastRequestSucceeded();
-	if (!ok || !target.IsCurrent()) return;
+	_processRefreshRequested = true;
+	_loaded = true; // Initial/manual cadence: failures do not retry on every frame.
+	PollAsyncResults();
+}
+
+void ProcessObjectsView::PublishProcesses(const std::vector<KERNEL_PROCESS_ENTRY>& entries) {
 	_selectedProcess.reset();
 	_processes.clear();
 	_processes.reserve(entries.size());
@@ -627,8 +630,8 @@ void ProcessObjectsView::RunCrossCheck() {
 	_crossCheckFuture = std::async(std::launch::async, [target = TargetToken::Capture()]() {
 		TargetResult<DriverHelper::CrossCheckResult> result{ target };
 		if (!target.IsCurrent()) return result;
-		result.Value = target.Remote ? RemoteClient::CrossCheckProcesses() : DriverHelper::CrossCheckProcesses();
-		result.Succeeded = !target.Remote || RemoteClient::LastRequestSucceeded();
+		result.Value = target.Remote ? RemoteClient::CrossCheckProcesses() : DriverHelper::CrossCheckProcesses(&result.Succeeded);
+		if (target.Remote) result.Succeeded = RemoteClient::LastRequestSucceeded();
 		return result;
 	});
 }
@@ -811,6 +814,10 @@ void ProcessObjectsView::BuildDetailsPanel() {
 }
 
 void ProcessObjectsView::PollAsyncResults() {
+	if (_processFuture.valid() && _processFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+		auto result = ConsumeViewResult(_processFuture, "Process objects");
+		if (result.CanPublish()) PublishProcesses(result.Value);
+	}
 	// Poll async PDB resolution
 	if (_pdbResolving && _pdbFuture.valid() &&
 		_pdbFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
@@ -824,14 +831,14 @@ void ProcessObjectsView::PollAsyncResults() {
 
 		// Auto-refresh now that offsets are available to the driver
 		if (_pdbOffsetsResolved)
-			RefreshProcesses();
+			_processRefreshRequested = true;
 		}
 	}
 
 	// Poll async cross-check
 	if (_crossCheckRunning && _crossCheckFuture.valid() &&
 		_crossCheckFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		auto query = _crossCheckFuture.get();
+		auto query = ConsumeViewResult(_crossCheckFuture, "Process cross-check");
 		_crossCheckRunning = false;
 		if (query.CanPublish()) {
 		auto& result = query.Value;
@@ -856,10 +863,21 @@ void ProcessObjectsView::PollAsyncResults() {
 		}
 	}
 
+	if (_processRefreshRequested && !_processFuture.valid()) {
+		_processRefreshRequested = false;
+		_loaded = true;
+		_processFuture = std::async(std::launch::async, [target = TargetToken::Capture()] {
+			TargetResult<std::vector<KERNEL_PROCESS_ENTRY>> result{ target };
+			if (!target.IsCurrent()) return result;
+			result.Value = target.Remote ? RemoteClient::GetProcessObjects() : DriverHelper::GetProcessObjects(&result.Succeeded);
+			if (target.Remote) result.Succeeded = RemoteClient::LastRequestSucceeded();
+			return result;
+		});
+	}
 }
 
 void ProcessObjectsView::ResetForTargetChange() {
-	_processes.clear(); _selectedProcess.reset(); _loaded = false;
+	_processes.clear(); _selectedProcess.reset(); _loaded = false; _processRefreshRequested = false;
 	_pdbResolutionAttempted = _pdbOffsetsResolved = _pdbHasDetailedFields = false; _pdbStatus.clear();
 	_crossCheckEntries.clear(); _crossCheckHeader = {}; _crossCheckRan = _showCrossCheck = false; _crossCheckStatus.clear();
 }
