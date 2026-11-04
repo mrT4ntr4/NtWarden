@@ -110,7 +110,7 @@ std::wstring WinSys::ServiceManager::GetServiceDescription(const std::wstring & 
 }
 
 wil::unique_schandle ServiceManager::OpenServiceHandle(const std::wstring & name, ServiceAccessMask access) {
-	wil::unique_schandle hScm(::OpenSCManager(nullptr, nullptr, SC_MANAGER_ALL_ACCESS));
+	wil::unique_schandle hScm(::OpenSCManager(nullptr, nullptr, SC_MANAGER_CONNECT));
 	if (!hScm)
 		return nullptr;
 

@@ -1,0 +1,4 @@
+
+  service_tests.cpp
+  performance.vcxproj -> D:\NtWarden\tests\performance\bin\performance.exe
+FAIL: read-only service configuration must succeed with SCM CONNECT
