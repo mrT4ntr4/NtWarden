@@ -13,6 +13,7 @@
 #include "RenderPolicy.h"
 #include "LoggerView.h"
 #include "imgui_internal.h"
+#include "ImGuiFrame.h"
 
 // Data
 ID3D11Device* g_pd3dDevice = nullptr;
@@ -138,7 +139,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
 			if(wake && wait==WAIT_OBJECT_0) frames.NotifyWake(UiDeadline::Clock::now(),false);
 			continue;
 		}
-		const bool viewports=g.GetTabManager().IsPerformanceOverlayEnabled() || (!settings.VmMode && settings.ExtraViewports);
+		// Menu changes apply together at the next frame boundary.
+		const bool extraViewports=!settings.VmMode && settings.ExtraViewports;
+		const bool viewports=g.GetTabManager().IsPerformanceOverlayEnabled() || extraViewports;
 		if(viewports) io.ConfigFlags|=ImGuiConfigFlags_ViewportsEnable;
 		else io.ConfigFlags&=~ImGuiConfigFlags_ViewportsEnable;
 
@@ -164,7 +167,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
 		Globals::Get().GetTabManager().BuildTabs();
 		if(drawMain && settings.ShowPet && !settings.VmMode) PixelOwl::Render();
 		frameActive=ImGui::IsAnyItemActive() || ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId);
-		if(settings.VmMode || !settings.ExtraViewports) {
+		if(!extraViewports) {
 			auto& context=*ImGui::GetCurrentContext();
 			for(auto* window:context.Windows) {
 				bool overlay=window->RootWindowPopupTree && strcmp(window->RootWindowPopupTree->Name,"Performance Overlay")==0;
@@ -191,11 +194,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
 		}
 
 		// Update and Render additional Platform Windows
-		if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
-		{
-			ImGui::UpdatePlatformWindows();
-			ImGui::RenderPlatformWindowsDefault();
-		}
+		CompleteImGuiPlatformFrame(viewports);
 
 		frames.Submitted(now);
 		if(drawMain) {

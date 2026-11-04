@@ -21,7 +21,12 @@ void SymbolLockChecks();
 void NamespaceChecks();
 void SymbolRefreshOverlapChecks();
 void ObjectRefreshSortChecks();
+void ViewportLifecycleChecks();
 int main(int argc, char** argv) {
+ if (argc > 1 && std::string(argv[1]) == "viewport-lifecycle") {
+  try { ViewportLifecycleChecks(); return 0; }
+  catch(const std::exception& error) { std::cerr << error.what() << "\n"; return 1; }
+ }
  if (argc > 1 && std::string(argv[1]) == "closure") {
   int failures=0;
   for(auto check : {SymbolRefreshOverlapChecks,ObjectRefreshSortChecks}) {
@@ -51,6 +56,7 @@ int main(int argc, char** argv) {
   ErrorChecks();
   MemoryChecks();
   LifecycleChecks();
+  ViewportLifecycleChecks();
   SymbolChecks();
   SymbolRefreshOverlapChecks();
   RegistryChecks();
