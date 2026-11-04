@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ViewBase.h"
+#include "TargetToken.h"
+#include <future>
 
 class ObjectManagerView : public ViewBase {
 public:
@@ -22,6 +24,7 @@ public:
 	ObjectManagerView();
 	void BuildWindow();
 	void ResetForTargetChange();
+	void PollAsyncResults();
 	void Refresh();
 
 private:
@@ -37,6 +40,7 @@ private:
 	DirectoryNode* FindDirectoryByPath(DirectoryNode& node, const std::wstring& path);
 	bool JumpToTarget();
 
+	std::future<TargetResult<std::unique_ptr<DirectoryNode>>> _refreshFuture;
 	std::unique_ptr<DirectoryNode> _root;
 	DirectoryNode* _selectedDirectory{ nullptr };
 	std::vector<ObjectEntry*> _flatObjects;

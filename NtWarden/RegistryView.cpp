@@ -6,6 +6,7 @@ using namespace RegistryData;
 #include "LoggerView.h"
 #include "RemoteClient.h"
 #include "TargetToken.h"
+#include "RenderPolicy.h"
 #include "imgui_internal.h"
 
 #include <algorithm>
@@ -302,26 +303,16 @@ RegistryView::RegistryView() : ViewBase(0) {
 }
 
 void RegistryView::Refresh() {
-	// Keep the current remote tree and values when a refresh request fails.
-	if (RemoteClient::IsRemoteMode() && _selectedNode) {
-		_selectedNode->Enumerated = false;
-		EnsureChildrenEnumerated(*_selectedNode);
-		EnumerateValues();
-		return;
-	}
-	const auto selectedPath = _selectedNode ? _selectedNode->FullPath : std::wstring();
-	_selectedNode = nullptr;
-	_roots = CreateHiveRoots();
-	_values.clear();
-	_selectedValueIndex = _editingValueIndex = -1;
-	_openEditPopup = _keyWritable = false;
-	*_editBuffer = *_editStatus = 0;
-	if (!selectedPath.empty()) NavigateToPath(selectedPath);
-	if (!_selectedNode && !_roots.empty()) SelectNode(_roots.front().get());
-	LoggerView::AddLog(LoggerView::UserModeLog, "Registry browser refreshed");
+	if (_selectedNode) { _selectedNode->Enumerated=false; _selectedNode->EnumerationFailed=false; EnsureChildrenEnumerated(*_selectedNode); EnumerateValues(); return; }
+	_roots=CreateHiveRoots();
+	if(!_roots.empty()) SelectNode(_roots.front().get());
 }
 
 void RegistryView::BuildWindow() {
+	PollAsyncResults();
+	if(!_pendingNavigation.empty()) { auto path=_pendingNavigation; NavigateToPath(path); }
+	if(_refreshFuture.valid()) ImGui::TextDisabled("Refreshing registry...");
+	else if(_refreshFailed) ImGui::TextDisabled("Registry refresh failed; cached data retained. Use Refresh to retry.");
 	if (_roots.empty()) {
 		Refresh();
 	}
@@ -532,15 +523,63 @@ void RegistryView::BuildValuesPane() {
 }
 
 
-void RegistryView::EnsureChildrenEnumerated(RegistryNode& node) {
-	if (node.Enumerated)
-		return;
+RegistryView::RegistryNode* RegistryView::FindNode(const std::wstring& path) {
+ std::function<RegistryNode*(RegistryNode&)> find=[&](RegistryNode& node)->RegistryNode* {
+  if(node.FullPath==path) return &node;
+  for(auto& child:node.Children) if(auto result=find(*child)) return result;
+  return nullptr;
+ };
+ for(auto& root:_roots) if(auto result=find(*root)) return result;
+ return nullptr;
+}
+void RegistryView::QueueRequest(const RegistryNode& node,bool values) {
+ if(_activePath==node.FullPath && _activeValues==values) return;
+ for(auto& request:_requests) if(request.Path==node.FullPath && request.Values==values) return;
+ if(values) std::erase_if(_requests,[](auto& request){return request.Values;});
+ if(_requests.size()>=32) _requests.pop_front();
+ _requests.push_back({node.RootKey,node.SubKeyPath,node.FullPath,values});
+ PollAsyncResults();
+}
+void RegistryView::PollAsyncResults() {
+ if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  _activePath.clear();
+  try { auto result=_refreshFuture.get();
+  if(!result.CanPublish() && result.Target.IsCurrent()) { _refreshFailed=true; if(auto node=FindNode(result.Value.Node.FullPath)) node->EnumerationFailed=true; _pendingNavigation.clear(); }
+  if(result.CanPublish()) { _refreshFailed=false;
+   auto& snapshot=result.Value;
+   if(auto node=FindNode(snapshot.Node.FullPath)) {
+    if(snapshot.IsValues) {
+     if(_selectedNode && _selectedNode->FullPath==snapshot.Node.FullPath) {
+      _values=std::move(snapshot.Values); _keyWritable=snapshot.Writable; _effectivePath=snapshot.EffectivePath.empty()?snapshot.Node.FullPath:snapshot.EffectivePath;
+      _selectedValueIndex=_values.empty()?-1:0; _editingValueIndex=-1; _openEditPopup=false; SyncEditorFromSelection();
+     }
+    } else {
+     auto selected=_selectedNode ? _selectedNode->FullPath : std::wstring();
+     node->Children=std::move(snapshot.Node.Children); node->Enumerated=true;
+     _selectedNode=FindNode(selected);
+     if(!_selectedNode) { _values.clear(); SelectNode(node); }
+    }
+   }
+  }} catch(const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog,"Registry refresh failed: %s",error.what()); }
+ }
+ if(_refreshFuture.valid() || _requests.empty()) return;
+ auto request=std::move(_requests.front()); _requests.pop_front();
+ _activePath=request.Path; _activeValues=request.Values; auto target=TargetToken::Capture();
+ _refreshFuture=std::async(std::launch::async,[request,target] {
+  auto result=request.Values ? CollectValues(request,target) : CollectChildren(request,target); WakeUi(); return result;
+ });
+}
+void RegistryView::EnsureChildrenEnumerated(RegistryNode& node) { if(!node.Enumerated && !node.EnumerationFailed) QueueRequest(node,false); }
+TargetResult<RegistryView::Snapshot> RegistryView::CollectChildren(Request request,TargetToken target) {
+ TargetResult<Snapshot> result{target}; if(!target.IsCurrent()) return result;
+ auto& node=result.Value.Node; node.RootKey=request.Root; node.SubKeyPath=request.SubKey; node.FullPath=request.Path;
 
-	if (RemoteClient::IsRemoteMode()) {
-		auto target = TargetToken::Capture();
+
+
+	if (target.Remote) {
 		auto children = RemoteClient::EnumRegistrySubKeys(node.FullPath);
 		const bool ok = RemoteClient::LastRequestSucceeded();
-		if (!ok || !target.IsCurrent()) return;
+		if (!ok || !target.IsCurrent()) return result;
 		node.Children.clear();
 		node.Children.reserve(children.size());
 		for (const auto& remoteChild : children) {
@@ -555,28 +594,26 @@ void RegistryView::EnsureChildrenEnumerated(RegistryNode& node) {
 		std::sort(node.Children.begin(), node.Children.end(), [](const auto& left, const auto& right) {
 			return _wcsicmp(left->Name.c_str(), right->Name.c_str()) < 0;
 		});
-		node.Enumerated = true;
-		return;
+		result.Succeeded=true;
+		return result;
 	}
 
 	wil::unique_hkey key;
 	if (::RegOpenKeyExW(node.RootKey, node.SubKeyPath.empty() ? nullptr : node.SubKeyPath.c_str(), 0, KEY_READ, key.addressof()) != ERROR_SUCCESS) {
-		node.Enumerated = true;
-		return;
+		return result;
 	}
 
 	DWORD subKeyCount = 0;
 	DWORD maxSubKeyLen = 0;
 	if (::RegQueryInfoKeyW(key.get(), nullptr, nullptr, nullptr, &subKeyCount, &maxSubKeyLen, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
-		node.Enumerated = true;
-		return;
+		return result;
 	}
 
 	std::vector<wchar_t> name(maxSubKeyLen + 1);
 	for (DWORD index = 0; index < subKeyCount; index++) {
 		DWORD chars = static_cast<DWORD>(name.size());
 		if (::RegEnumKeyExW(key.get(), index, name.data(), &chars, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
-			continue;
+			return result;
 
 		auto child = std::make_unique<RegistryNode>();
 		child->Name.assign(name.data(), chars);
@@ -589,14 +626,14 @@ void RegistryView::EnsureChildrenEnumerated(RegistryNode& node) {
 	std::sort(node.Children.begin(), node.Children.end(), [](const auto& left, const auto& right) {
 		return _wcsicmp(left->Name.c_str(), right->Name.c_str()) < 0;
 	});
-	node.Enumerated = true;
+	result.Succeeded=true; return result;
 }
 
 void RegistryView::SelectNode(RegistryNode* node) {
 	if (_selectedNode != node) _values.clear();
 	_selectedNode = node;
 	_pathBufferDirty = true;
-	_keyWritable = ProbeWriteAccess();
+	_keyWritable=false; _effectivePath=node ? node->FullPath : std::wstring();
 	EnumerateValues();
 	_selectedValueIndex = _values.empty() ? -1 : 0;
 	SyncEditorFromSelection();
@@ -644,7 +681,9 @@ void RegistryView::NavigateToPath(const std::wstring& path) {
 				break;
 			}
 		}
+		if (!found && !current->Enumerated) { _pendingNavigation=path; return; }
 		if (!found) {
+			_pendingNavigation.clear();
 			LoggerView::AddLog(LoggerView::UserModeLog, "Registry subkey not found: %ws", parts[i].c_str());
 			// Select as far as we got
 			SelectNode(current);
@@ -653,6 +692,7 @@ void RegistryView::NavigateToPath(const std::wstring& path) {
 		current = found;
 	}
 
+	_pendingNavigation.clear();
 	SelectNode(current);
 }
 
@@ -672,15 +712,19 @@ void RegistryView::OpenEditDialog(int index) {
 	_openEditPopup = true;
 }
 
-void RegistryView::EnumerateValues() {
-	if (_selectedNode == nullptr)
-		return;
+void RegistryView::EnumerateValues() { if(_selectedNode) QueueRequest(*_selectedNode,true); }
+TargetResult<RegistryView::Snapshot> RegistryView::CollectValues(Request request,TargetToken target) {
+ TargetResult<Snapshot> result{target}; if(!target.IsCurrent()) return result;
+ auto& node=result.Value.Node; node.RootKey=request.Root; node.SubKeyPath=request.SubKey; node.FullPath=request.Path;
 
-	if (RemoteClient::IsRemoteMode()) {
-		auto target = TargetToken::Capture();
-		auto remoteValues = RemoteClient::EnumRegistryValues(_selectedNode->FullPath);
+ result.Value.IsValues=true; auto& _values=result.Value.Values;
+
+
+
+	if (target.Remote) {
+		auto remoteValues = RemoteClient::EnumRegistryValues(node.FullPath);
 		const bool ok = RemoteClient::LastRequestSucceeded();
-		if (!ok || !target.IsCurrent()) return;
+		if (!ok || !target.IsCurrent()) return result;
 		_values.clear();
 		_values.reserve(remoteValues.size());
 		for (const auto& remoteValue : remoteValues) {
@@ -694,19 +738,19 @@ void RegistryView::EnumerateValues() {
 			if (remoteValue.DataSize == sizeof(remoteValue.Data)) value.DataText += L" [limited preview]";
 			_values.push_back(std::move(value));
 		}
-		return;
+		result.Succeeded=true; return result;
 	}
 
 	wil::unique_hkey key;
-	if (::RegOpenKeyExW(_selectedNode->RootKey, _selectedNode->SubKeyPath.empty() ? nullptr : _selectedNode->SubKeyPath.c_str(), 0, KEY_READ, key.addressof()) != ERROR_SUCCESS)
-		return;
+	if (::RegOpenKeyExW(node.RootKey, node.SubKeyPath.empty() ? nullptr : node.SubKeyPath.c_str(), 0, KEY_READ, key.addressof()) != ERROR_SUCCESS)
+		return result;
 
 	DWORD valueCount = 0;
 	DWORD maxValueNameLen = 0;
 	DWORD maxValueDataLen = 0;
 	if (::RegQueryInfoKeyW(key.get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
 		&valueCount, &maxValueNameLen, &maxValueDataLen, nullptr, nullptr) != ERROR_SUCCESS)
-		return;
+		return result;
 
 	_values.clear();
 	std::vector<wchar_t> valueName(maxValueNameLen + 2);
@@ -716,7 +760,7 @@ void RegistryView::EnumerateValues() {
 		DWORD dataBytes = static_cast<DWORD>(data.size());
 		DWORD type = 0;
 		if (::RegEnumValueW(key.get(), index, valueName.data(), &nameChars, nullptr, &type, data.data(), &dataBytes) != ERROR_SUCCESS)
-			continue;
+			return result;
 
 		RegistryValue value;
 		value.IsDefault = nameChars == 0;
@@ -727,6 +771,16 @@ void RegistryView::EnumerateValues() {
 		value.EditText = RegDataToEditString(type, data.data(), dataBytes);
 		_values.push_back(std::move(value));
 	}
+
+ wil::unique_hkey writable;
+ result.Value.Writable=::RegOpenKeyExW(node.RootKey,node.SubKeyPath.empty()?nullptr:node.SubKeyPath.c_str(),0,KEY_SET_VALUE,writable.addressof())==ERROR_SUCCESS;
+ result.Value.EffectivePath=node.FullPath;
+ if(node.RootKey==HKEY_CLASSES_ROOT) {
+  auto path=std::wstring(L"Software\\Classes")+(node.SubKeyPath.empty() ? L"" : L"\\"+node.SubKeyPath);
+  wil::unique_hkey classes;
+  result.Value.EffectivePath=(::RegOpenKeyExW(HKEY_CURRENT_USER,path.c_str(),0,KEY_READ,classes.addressof())==ERROR_SUCCESS ? L"HKEY_CURRENT_USER\\" : L"HKEY_LOCAL_MACHINE\\")+path;
+ }
+ result.Succeeded=true; return result;
 }
 
 bool RegistryView::ProbeWriteAccess() const {
@@ -746,26 +800,7 @@ bool RegistryView::ProbeWriteAccess() const {
 	return status == ERROR_SUCCESS;
 }
 
-std::wstring RegistryView::GetEffectivePath() const {
-	if (_selectedNode == nullptr)
-		return {};
-	if (RemoteClient::IsRemoteMode())
-		return _selectedNode->FullPath;
-	if (_selectedNode->RootKey != HKEY_CLASSES_ROOT)
-		return _selectedNode->FullPath;
-
-	wil::unique_hkey key;
-	auto hkcuPath = std::wstring(L"Software\\Classes");
-	if (!_selectedNode->SubKeyPath.empty())
-		hkcuPath += L"\\" + _selectedNode->SubKeyPath;
-	if (::RegOpenKeyExW(HKEY_CURRENT_USER, hkcuPath.c_str(), 0, KEY_READ, key.addressof()) == ERROR_SUCCESS)
-		return L"HKEY_CURRENT_USER\\" + hkcuPath;
-
-	auto hklmPath = std::wstring(L"Software\\Classes");
-	if (!_selectedNode->SubKeyPath.empty())
-		hklmPath += L"\\" + _selectedNode->SubKeyPath;
-	return L"HKEY_LOCAL_MACHINE\\" + hklmPath;
-}
+std::wstring RegistryView::GetEffectivePath() const { return _effectivePath; }
 
 std::string RegistryView::GetAccessStatusText() const {
 	if (_selectedNode == nullptr)
@@ -941,4 +976,4 @@ std::vector<std::unique_ptr<RegistryView::RegistryNode>> RegistryView::CreateHiv
 	return roots;
 }
 
-void RegistryView::ResetForTargetChange() { _selectedNode = nullptr; _roots.clear(); _values.clear(); _selectedValueIndex = _editingValueIndex = -1; _openEditPopup = _keyWritable = false; _editBuffer[0] = _editStatus[0] = _pathBuffer[0] = 0; _pathBufferDirty = false; }
+void RegistryView::ResetForTargetChange() { _requests.clear(); _activePath.clear(); _pendingNavigation.clear(); _effectivePath.clear(); _selectedNode = nullptr; _roots.clear(); _values.clear(); _selectedValueIndex = _editingValueIndex = -1; _openEditPopup = _keyWritable = false; _editBuffer[0] = _editStatus[0] = _pathBuffer[0] = 0; _pathBufferDirty = false; }

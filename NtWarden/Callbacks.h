@@ -18,6 +18,8 @@ namespace Callbacks {
 	void RenderCallbackTables();
 	void Refresh();
 	void ResetForTargetChange();
+	void PollAsyncResults();
+	void Shutdown();
 
 	// Callback integrity analysis
 	struct IntegrityEntry {

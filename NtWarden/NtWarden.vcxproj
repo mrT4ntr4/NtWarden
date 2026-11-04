@@ -293,6 +293,15 @@
     </None>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="CompletedCache.h" />
+    <ClInclude Include="LogBuffer.h" />
+    <ClInclude Include="ProcessSnapshot.h" />
+    <ClInclude Include="RenderPolicy.h" />
+    <ClInclude Include="RotatingLogFile.h" />
+    <ClInclude Include="UiWork.h" />
+    <ClInclude Include="ViewResult.h" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\WinSys\WinSys.vcxproj">
       <Project>{cafa77fb-4a19-47b4-909c-9af25f0091a7}</Project>
     </ProjectReference>

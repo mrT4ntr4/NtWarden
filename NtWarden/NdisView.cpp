@@ -3,6 +3,7 @@
 #include "NdisView.h"
 #include "RemoteClient.h"
 #include "TargetToken.h"
+#include "RenderPolicy.h"
 #include "LoggerView.h"
 #include <iphlpapi.h>
 #include <iptypes.h>
@@ -29,7 +30,6 @@ namespace {
 }
 
 NdisView::NdisView() : ViewBase(0) {
-	Refresh();
 }
 
 void NdisView::RefreshNow() {
@@ -38,16 +38,34 @@ void NdisView::RefreshNow() {
 }
 
 void NdisView::BuildWindow() {
+	if(_refreshFuture.valid()) ImGui::TextDisabled("Refreshing...");
+	else if(_refreshFailed) ImGui::TextDisabled("Refresh failed; cached data retained. Use Refresh to retry.");
+	else ImGui::TextUnformatted(" ");
+	PollAsyncResults();
+	if (!_started) { _started=true; Refresh(); }
 	BuildToolBar();
 	BuildTable();
 }
 
-void NdisView::Refresh() {
-	auto target = TargetToken::Capture();
+void NdisView::Refresh() { _refreshRequested=true; PollAsyncResults(); }
+void NdisView::PollAsyncResults() {
+ if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_refreshFuture.get(); if(result.CanPublish()) { _adapters=std::move(result.Value._adapters); _refreshFailed=false; MarkUpdated(); } else if(result.Target.IsCurrent()) _refreshFailed=true; }
+  catch(const std::exception& error) { _refreshFailed=true; LoggerView::AddLog(LoggerView::UserModeLog,"NdisView refresh failed: %s",error.what()); }
+ }
+ if(_refreshFuture.valid() || !_refreshRequested) return;
+ _refreshRequested=false; auto target=TargetToken::Capture();
+ _refreshFuture=std::async(std::launch::async,[target] { auto result=Collect(target); WakeUi(); return result; }); MarkUpdated();
+}
+
+TargetResult<NdisView::Snapshot> NdisView::Collect(TargetToken target) {
+	TargetResult<Snapshot> result{target};
+	if (!target.IsCurrent()) return result;
+	auto& _adapters=result.Value._adapters;
 	if (target.Remote) {
 		auto remote = RemoteClient::GetAdapters();
 		const bool ok = RemoteClient::LastRequestSucceeded();
-		if (!ok || !target.IsCurrent()) return;
+		if (!ok || !target.IsCurrent()) return result;
 		_adapters.clear();
 		for (const auto& a : remote) {
 			AdapterInfo info;
@@ -62,7 +80,7 @@ void NdisView::Refresh() {
 			_adapters.push_back(std::move(info));
 		}
 		LoggerView::AddLog(LoggerView::UserModeLog, "Loaded %d network adapters (remote)", static_cast<int>(_adapters.size()));
-		return;
+		result.Succeeded=true; return result;
 	}
 
 	_adapters.clear();
@@ -76,9 +94,10 @@ void NdisView::Refresh() {
 		error = ::GetAdaptersInfo(adapters, &size);
 	}
 
+	if(error==ERROR_NO_DATA) { result.Succeeded=true; return result; }
 	if (error != NO_ERROR) {
 		LoggerView::AddLog(LoggerView::UserModeLog, "GetAdaptersInfo failed: %u", error);
-		return;
+		return result;
 	}
 
 	for (auto adapter = adapters; adapter; adapter = adapter->Next) {
@@ -95,6 +114,8 @@ void NdisView::Refresh() {
 	}
 
 	LoggerView::AddLog(LoggerView::UserModeLog, "Loaded %d network adapters", static_cast<int>(_adapters.size()));
+
+	result.Succeeded=true; return result;
 }
 
 void NdisView::BuildToolBar() {
@@ -171,4 +192,4 @@ PCWSTR NdisView::IfTypeToString(ULONG type) {
 	}
 }
 
-void NdisView::ResetForTargetChange() { _adapters.clear(); }
+void NdisView::ResetForTargetChange() { _refreshRequested=_refreshFailed=false; _started=false; _adapters.clear(); }

@@ -3,6 +3,7 @@
 #include "ETWView.h"
 #include "RemoteClient.h"
 #include "TargetToken.h"
+#include "RenderPolicy.h"
 #include "LoggerView.h"
 #include <evntrace.h>
 #include <tdh.h>
@@ -41,7 +42,6 @@ namespace {
 
 ETWView::ETWView() : ViewBase(10000)
 {
-	Refresh();
 }
 
 void ETWView::RefreshNow() {
@@ -51,6 +51,11 @@ void ETWView::RefreshNow() {
 
 void ETWView::BuildWindow()
 {
+	if(_refreshFuture.valid()) ImGui::TextDisabled("Refreshing...");
+	else if(_refreshFailed) ImGui::TextDisabled("Refresh failed; cached data retained. Use Refresh to retry.");
+	else ImGui::TextUnformatted(" ");
+	PollAsyncResults();
+	if (!_started) { _started=true; Refresh(); }
 	BuildToolBar();
 	if (IsUpdateDue()) {
 		Refresh();
@@ -78,16 +83,30 @@ void ETWView::BuildToolBar()
 	DrawUpdateIntervalToolbar("##EtwUpdateInterval", false);
 }
 
-void ETWView::Refresh() {
-	auto target = TargetToken::Capture();
+void ETWView::Refresh() { _refreshRequested=true; PollAsyncResults(); }
+void ETWView::PollAsyncResults() {
+ if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_refreshFuture.get(); if(result.CanPublish()) { _sessions=std::move(result.Value._sessions); _providers=std::move(result.Value._providers); _refreshFailed=false; MarkUpdated(); } else if(result.Target.IsCurrent()) _refreshFailed=true; }
+  catch(const std::exception& error) { _refreshFailed=true; LoggerView::AddLog(LoggerView::UserModeLog,"ETWView refresh failed: %s",error.what()); }
+ }
+ if(_refreshFuture.valid() || !_refreshRequested) return;
+ _refreshRequested=false; auto target=TargetToken::Capture();
+ _refreshFuture=std::async(std::launch::async,[target] { auto result=Collect(target); WakeUi(); return result; }); MarkUpdated();
+}
+
+TargetResult<ETWView::Snapshot> ETWView::Collect(TargetToken target) {
+	TargetResult<Snapshot> result{target};
+	if (!target.IsCurrent()) return result;
+	auto& _sessions=result.Value._sessions;
+	auto& _providers=result.Value._providers;
 
 	if (target.Remote) {
 		auto remoteSessions = RemoteClient::GetEtwSessions();
 		const bool firstOk = RemoteClient::LastRequestSucceeded();
-		if (!firstOk || !target.IsCurrent()) return;
+		if (!firstOk || !target.IsCurrent()) return result;
 		auto remoteProviders = RemoteClient::GetEtwProviders();
 		const bool secondOk = RemoteClient::LastRequestSucceeded();
-		if (!secondOk || !target.IsCurrent()) return;
+		if (!secondOk || !target.IsCurrent()) return result;
 		_sessions.clear();
 		_providers.clear();
 		for (const auto& s : remoteSessions) {
@@ -118,7 +137,7 @@ void ETWView::Refresh() {
 		}
 
 		LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu ETW sessions, %zu providers (remote)", _sessions.size(), _providers.size());
-		return;
+		result.Succeeded=true; return result;
 	}
 
 	_sessions.clear();
@@ -141,6 +160,7 @@ void ETWView::Refresh() {
 
 	ULONG sessionCount = maxSessionCount;
 	auto status = ::QueryAllTraces(properties.data(), maxSessionCount, &sessionCount);
+	if (status != ERROR_SUCCESS) return result;
 	if (status == ERROR_SUCCESS) {
 		for (ULONG i = 0; i < sessionCount; i++) {
 			const auto prop = properties[i];
@@ -171,7 +191,10 @@ void ETWView::Refresh() {
 		}
 	}
 
+	if (status != ERROR_SUCCESS) return result;
 	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu ETW sessions, %zu providers", _sessions.size(), _providers.size());
+
+	result.Succeeded=true; return result;
 }
 
 void ETWView::BuildSessionsTable() {
@@ -243,4 +266,4 @@ void ETWView::BuildProvidersTable() {
 
 
 
-void ETWView::ResetForTargetChange() { _sessions.clear(); _providers.clear(); }
+void ETWView::ResetForTargetChange() { _refreshRequested=_refreshFailed=false; _started=false; _sessions.clear(); _providers.clear(); }

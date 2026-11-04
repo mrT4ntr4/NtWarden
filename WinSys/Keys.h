@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <algorithm>
+#include <cstring>
 
 #include <windows.h>
 #include <iphlpapi.h>
@@ -59,9 +60,10 @@ namespace WinSys {
 		bool operator==(const Connection& other) const {
 			return
 				Type == other.Type &&
-				LocalAddress == other.LocalAddress &&
-				LocalPort == other.LocalPort &&
-				Pid == other.Pid;
+				std::memcmp(ucLocalAddress, other.ucLocalAddress, (Type == ConnectionType::TcpV6 || Type == ConnectionType::UdpV6) ? 16 : 4) == 0 &&
+				std::memcmp(ucRemoteAddress, other.ucRemoteAddress, (Type == ConnectionType::TcpV6 || Type == ConnectionType::UdpV6) ? 16 : 4) == 0 &&
+				LocalPort == other.LocalPort && RemotePort == other.RemotePort &&
+				TimeStamp == other.TimeStamp && Pid == other.Pid;
 		}
 	};
 
@@ -84,6 +86,11 @@ struct std::hash<WinSys::HandleKey> {
 template<>
 struct std::hash<WinSys::Connection> {
 	const size_t operator()(const WinSys::Connection& conn) const {
-		return conn.Pid ^ conn.LocalAddress ^ (conn.LocalPort << 6) ^ ((int)conn.Type << 20);
+		size_t result = conn.Pid;
+		auto mix = [&](size_t value) { result ^= value + 0x9e3779b9 + (result << 6) + (result >> 2); };
+		mix(static_cast<size_t>(conn.Type)); mix(conn.LocalPort); mix(conn.RemotePort); mix(static_cast<size_t>(conn.TimeStamp));
+		const int bytes = (conn.Type == WinSys::ConnectionType::TcpV6 || conn.Type == WinSys::ConnectionType::UdpV6) ? 16 : 4;
+		for (int i = 0; i < bytes; ++i) { mix(conn.ucLocalAddress[i]); mix(conn.ucRemoteAddress[i]); }
+		return result;
 	}
 };

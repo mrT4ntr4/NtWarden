@@ -16,6 +16,8 @@
 #include "resource.h"
 #include "LoggerView.h"
 #include "RemoteClient.h"
+#include "ViewResult.h"
+#include "RenderPolicy.h"
 
 using namespace ImGui;
 
@@ -236,7 +238,7 @@ namespace {
 ProcessesView::ProcessesView() : ViewBase(5000) { }
 
 void ProcessesView::ResetForTargetChange() {
-	_selectedProcess.reset(); _processes.clear(); _processesEx.clear();
+	_selectedProcess.reset(); _processes.clear(); _processesEx.clear(); _publication = {}; _workerPm=std::make_shared<QueryState>();
 	_modalOpen = _killFailed = false;
 	for (auto& [key, props] : _processProperties) {
 		props->ResetForTargetChange();
@@ -253,8 +255,8 @@ void ProcessesView::ResetForTargetChange() {
 
 void ProcessesView::PollAsyncResults() {
 	for (auto it = _retiredProperties.begin(); it != _retiredProperties.end();) {
-		(*it)->RefreshHandles();
-		if (!(*it)->IsHandleRefreshPending()) it = _retiredProperties.erase(it);
+		(*it)->PollAsyncResults();
+		if (!(*it)->HasPendingAsync()) it = _retiredProperties.erase(it);
 		else ++it;
 	}
 	for (auto it = _retiredSecurityWindows.begin(); it != _retiredSecurityWindows.end();) {
@@ -264,7 +266,7 @@ void ProcessesView::PollAsyncResults() {
 	}
 	if (_remoteFetchPending && _remoteFuture.valid() &&
 		_remoteFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		auto result = _remoteFuture.get(); _remoteFetchPending = false;
+		auto result = ConsumeViewResult(_remoteFuture,"ProcessesView"); _remoteFetchPending = false;
 		if (result.CanPublish()) {
 			auto selectedKey = _selectedProcess ? _selectedProcess->Key : WinSys::ProcessOrThreadKey{};
 			_selectedProcess.reset(); _processes.clear(); _processesEx.clear();
@@ -277,10 +279,25 @@ void ProcessesView::PollAsyncResults() {
 			MarkUpdated();
 		}
 	}
+	if (_localFuture.valid() && _localFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+		try {
+			auto result = _localFuture.get();
+			if (result.CanPublish()) {
+				_publication.Apply(std::move(result.Value));
+				DoUpdate();
+				if (_sortColumn >= 0) DoSort(_sortColumn, _sortAscending);
+				MarkUpdated();
+			}
+		} catch (const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog,"Process refresh failed: %s",error.what()); }
+	}
+
 	for (auto it = _processProperties.begin(); it != _processProperties.end();) {
-		it->second->RefreshHandles();
-		if (!it->second->WindowOpen && !it->second->IsHandleRefreshPending()) it = _processProperties.erase(it);
-		else ++it;
+		it->second->PollAsyncResults();
+		if (!it->second->WindowOpen && !it->second->HasPendingAsync()) {
+			const auto key=it->first;
+			if(std::none_of(_processes.begin(),_processes.end(),[&](auto& process) { return process->Key==key; })) _processesEx.erase(key);
+			it = _processProperties.erase(it);
+		} else ++it;
 	}
 	for (auto it = _processSecurityWindows.begin(); it != _processSecurityWindows.end();) {
 		it->second->View.PollAsyncResults();
@@ -289,10 +306,15 @@ void ProcessesView::PollAsyncResults() {
 	}
 }
 
-void ProcessesView::RefreshNow() {
+void ProcessesView::RefreshNow(bool refreshMetadata) {
+	if(refreshMetadata) {
+		ProcessInfoEx::InvalidateIconCache();
+		for(auto& [key,metadata]:_processesEx) metadata.ResetMetadata();
+	}
+	MarkUpdated();
 	PollAsyncResults();
 	if (RemoteClient::IsRemoteMode()) {
-		if (!_remoteFetchPending) {
+		if (!_remoteFetchPending && !_localFuture.valid()) {
 			auto target = TargetToken::Capture();
 			_remoteFuture = std::async(std::launch::async, [target]() {
 				TargetResult<std::vector<ProcessInfoNet>> result{ target };
@@ -306,18 +328,18 @@ void ProcessesView::RefreshNow() {
 		return;
 	}
 
-	auto empty = _processes.empty();
-	if (empty) {
-		_processes.reserve(1024);
-		_processesEx.reserve(1024);
-	}
-	_pm.EnumProcesses();
-	if (empty)
-		_processes = _pm.GetProcesses();
-	else
-		DoUpdate();
-	if (_sortColumn >= 0)
-		DoSort(_sortColumn, _sortAscending);
+	if (_remoteFetchPending || _localFuture.valid()) return;
+	auto target = TargetToken::Capture();
+	auto manager = _workerPm;
+	_localFuture = std::async(std::launch::async,[target,manager] {
+		TargetResult<ProcessRecords> result{target};
+		if (!target.IsCurrent()) return result;
+		if(!manager->Manager) manager->Manager=std::make_unique<WinSys::ProcessManager>();
+		manager->Manager->EnumProcesses();
+		result.Succeeded = manager->Manager->LastEnumerationSucceeded();
+		if (result.Succeeded) result.Value = CopyProcessRecords(manager->Manager->GetProcesses());
+		WakeUi(); return result;
+	});
 	MarkUpdated();
 }
 
@@ -329,7 +351,7 @@ void ProcessesView::BuildWindow() {
 	for (const auto& [key, p] : _processProperties) {
 		if (p->WindowOpen)
 			BuildPropertiesWindow(p.get());
-		else if (!p->IsHandleRefreshPending())
+		else if (!p->HasPendingAsync())
 			keys.push_back(key);
 	}
 
@@ -359,7 +381,7 @@ void ProcessesView::DoSort(int col, bool asc) {
 		else {
 			auto& px = GetProcessInfoEx(p.get());
 			k.User = px.UserName(); k.Path = px.GetExecutablePath();
-			k.Attributes = static_cast<int>(px.GetAttributes(_pm));
+			k.Attributes = static_cast<int>(px.GetAttributes());
 		}
 	}
 	std::sort(_processes.begin(), _processes.end(), [&](const auto& a, const auto& b) {
@@ -392,15 +414,21 @@ ProcessInfoEx& ProcessesView::GetProcessInfoEx(WinSys::ProcessInfo* pi) const {
 }
 
 void ProcessesView::DoUpdate() {
-	for (auto& pi : _pm.GetNewProcesses()) {
-		_processes.push_back(pi);
-		auto& px = GetProcessInfoEx(pi.get());
-		px.New(2000);
+	// Keep terminated UI objects for their existing highlight interval.
+	ProcessRecords retained;
+	for (const auto& p : _processes) if (GetProcessInfoEx(p.get()).IsTerminated()) retained.push_back(p);
+	_processes = _publication.Current;
+	for (auto& p : retained) _processes.push_back(p);
+	for (auto& p : _publication.Added) GetProcessInfoEx(p.get()).New(2000);
+	for (auto& p : _publication.Removed) {
+		GetProcessInfoEx(p.get()).Term(2000); _processes.push_back(p);
 	}
-
-	for (auto& pi : _pm.GetTerminatedProcesses()) {
-		auto& px = GetProcessInfoEx(pi.get());
-		px.Term(2000);
+	for (const auto& p : _publication.Current) {
+		auto& px = GetProcessInfoEx(p.get()); px.Rebind(p);
+		auto parent = std::find_if(_publication.Current.begin(),_publication.Current.end(),[&](auto& candidate) { return candidate->Id==p->ParentId; });
+		px.SetParentIsServices(parent != _publication.Current.end() && ::_wcsicmp((*parent)->GetImageName().c_str(),L"services.exe")==0);
+		if (auto props = GetProcessProperties(p.get())) props->SetProcess(p);
+		if (_selectedProcess && _selectedProcess->Key==p->Key) _selectedProcess=p;
 	}
 }
 
@@ -430,6 +458,41 @@ bool ProcessesView::TryKillProcess(WinSys::ProcessInfo* pi, bool& success) {
 		return true;
 	}
 	return false;
+}
+
+std::vector<int> ProcessesView::BuildVisibleIndices() {
+	const bool remote=RemoteClient::IsRemoteMode();
+	auto filter = GetFilterTextLower();
+		std::vector<int> indices;
+		indices.reserve(_processes.size());
+
+		auto count = static_cast<int>(_processes.size());
+		for (int i = 0; i < count; i++) {
+			const auto& p = _processes[i];
+			auto* px = remote ? nullptr : &GetProcessInfoEx(p.get());
+			if (px)
+				px->Filtered = false;
+			if (px && px->Update()) {
+				// process terminated
+				_processesEx.erase(p->Key);
+				_processes.erase(_processes.begin() + i);
+				i--;
+				count--;
+				continue;
+			}
+			if (!filter.IsEmpty()) {
+				CString name(p->GetImageName().c_str());
+				name.MakeLower();
+				if (name.Find(filter) < 0) {
+					if (px)
+						px->Filtered = true;
+					continue;
+				}
+			}
+			indices.push_back(i);
+		}
+
+	return indices;
 }
 
 void ProcessesView::BuildTable() {
@@ -470,36 +533,8 @@ void ProcessesView::BuildTable() {
 			DoSort(_sortColumn, _sortAscending);
 			specs->SpecsDirty = false;
 		}
-		auto filter = GetFilterTextLower();
-		std::vector<int> indices;
-		indices.reserve(_processes.size());
-
-		auto count = static_cast<int>(_processes.size());
-		for (int i = 0; i < count; i++) {
-			const auto& p = _processes[i];
-			auto* px = remote ? nullptr : &GetProcessInfoEx(p.get());
-			if (px)
-				px->Filtered = false;
-			if (px && px->Update()) {
-				// process terminated
-				_processesEx.erase(p->Key);
-				_processes.erase(_processes.begin() + i);
-				i--;
-				count--;
-				continue;
-			}
-			if (!filter.IsEmpty()) {
-				CString name(p->GetImageName().c_str());
-				name.MakeLower();
-				if (name.Find(filter) < 0) {
-					if (px)
-						px->Filtered = true;
-					continue;
-				}
-			}
-			indices.push_back(i);
-		}
-
+		auto indices=BuildVisibleIndices();
+		auto count=static_cast<int>(indices.size());
 
 		USES_CONVERSION;
 		ImGuiListClipper clipper;
@@ -531,7 +566,7 @@ void ProcessesView::BuildTable() {
 				}
 				TableNextRow();
 				if (px) {
-					auto [rowColor, textColor] = px->GetColors(_pm);
+					auto [rowColor, textColor] = px->GetColors();
 					(void)textColor;
 					auto useRowColor = rowColor.x >= 0.0f;
 					if (useRowColor)
@@ -647,7 +682,7 @@ void ProcessesView::BuildTable() {
 				if (remote)
 					TextUnformatted("-");
 				else {
-					auto attrs = ProcessAttributesToString(px->GetAttributes(_pm));
+					auto attrs = ProcessAttributesToString(px->GetAttributes());
 					Text("%s", attrs.GetString());
 				}
 			}
@@ -792,14 +827,8 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 
 		auto* pi = props->GetProcess();
 		if (ImGui::Button("Refresh##ProcessProperties")) {
-			_pm.EnumProcesses();
-			if (auto updated = _pm.GetProcessByKey(pi->Key); updated) {
-				props->SetProcess(updated);
-				LoggerView::AddLog(LoggerView::UserModeLog, "Refreshed properties for PID %u (%ws)", updated->Id, updated->GetImageName().c_str());
-			}
-			else {
-				LoggerView::AddLog(LoggerView::UserModeLog, "Properties refresh could not find PID %u; the process may have exited", pi->Id);
-			}
+			RefreshNow();
+			ProcessInfoEx::InvalidateIconCache();
 			_processesEx.erase(pi->Key);
 			props->ForceRefreshMemoryRegions();
 			props->ForceRefreshModules();
@@ -811,11 +840,7 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 
 		pi = props->GetProcess();
 		auto& px = GetProcessInfoEx(pi);
-		props->RefreshMemoryRegions();
-		props->RefreshModules();
-		props->RefreshHandles();
-
-		auto process = WinSys::Process::OpenById(pi->Id, WinSys::ProcessAccessMask::QueryLimitedInformation);
+		props->PollAsyncResults();
 
 		// Header with icon and process name
 		if (auto icon = px.Icon(); icon != nullptr) {
@@ -831,6 +856,8 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 		if (BeginTabBar("##PropTabs")) {
 			// ---- General tab ----
 			if (BeginTabItem("General")) {
+				auto details=px.Details();
+				TextDisabled("%s",!details ? "Loading process details..." : details->Available ? " " : "Process details unavailable. Use Refresh to retry.");
 				if (BeginTable("##General", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
 					TableSetupColumn("Field", ImGuiTableColumnFlags_WidthFixed, 180.0f);
 					TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
@@ -854,12 +881,12 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 					Row("Image Path", "%ws", px.GetExecutablePath().c_str());
 					Row("User", "%ws", px.UserName().c_str());
 
-					if (process) {
-						auto cmdLine = process->GetCommandLine();
+					if (details && details->Available) {
+						const auto& cmdLine=details->CommandLine;
 						if (!cmdLine.empty())
 							Row("Command Line", "%ws", cmdLine.c_str());
 
-						auto il = process->GetIntegrityLevel();
+						auto il=static_cast<WinSys::IntegrityLevel>(details->Integrity);
 						const char* ilStr = "Unknown";
 						switch (il) {
 						case WinSys::IntegrityLevel::Untrusted: ilStr = "Untrusted"; break;
@@ -872,16 +899,14 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 						}
 						Row("Integrity Level", "%s", ilStr);
 
-						Row("Elevated", "%s", process->IsElevated() ? "Yes" : "No");
-						Row("WoW64", "%s", process->IsWow64Process() ? "Yes" : "No");
-						Row(".NET Managed", "%s", process->IsManaged() ? "Yes" : "No");
-						Row("Immersive", "%s", process->IsImmersive() ? "Yes" : "No");
+						Row("Elevated", "%s", details->Elevated ? "Yes" : "No");
+						Row("WoW64", "%s", details->Wow64 ? "Yes" : "No");
+						Row(".NET Managed", "%s", details->Managed ? "Yes" : "No");
+						Row("Immersive", "%s", details->Immersive ? "Yes" : "No");
 
-						auto prot = process->GetProtection();
-						if (prot.has_value() && prot->Level != 0)
-							Row("Protection", "0x%02X", prot->Level);
+						if(details->Protection) Row("Protection","0x%02X",details->Protection);
 
-						auto pc = process->GetPriorityClass();
+						auto pc=static_cast<WinSys::ProcessPriorityClass>(details->Priority);
 						const char* pcStr = "Unknown";
 						switch (pc) {
 						case WinSys::ProcessPriorityClass::Idle: pcStr = "Idle (4)"; break;
@@ -892,8 +917,8 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 						case WinSys::ProcessPriorityClass::Realtime: pcStr = "Real-time (24)"; break;
 						}
 						Row("Priority Class", "%s", pcStr);
-						Row("Memory Priority", "%d", process->GetMemoryPriority());
-						Row("I/O Priority", "%d", (int)process->GetIoPriority());
+						Row("Memory Priority", "%d", details->MemoryPriority);
+						Row("I/O Priority", "%d", (int)details->IoPriority);
 					}
 
 					if (pi->CreateTime != 0) {
@@ -908,7 +933,7 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 						}
 					}
 
-					auto attrs = ProcessAttributesToString(px.GetAttributes(_pm));
+					auto attrs = ProcessAttributesToString(px.GetAttributes());
 					if (!attrs.IsEmpty())
 						Row("Attributes", "%s", attrs.GetString());
 
@@ -950,6 +975,7 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 
 			// ---- Memory tab ----
 			if (BeginTabItem("Memory")) {
+				props->RefreshMemoryRegions();
 				auto const& regions = props->GetMemoryRegions();
 				auto mapStats = ComputeAddressMapStats(regions);
 
@@ -1011,6 +1037,7 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 			}
 
 			if (BeginTabItem("DLLs")) {
+				props->RefreshModules();
 				auto const& modules = props->GetModules();
 				size_t onDiskCount = 0;
 				size_t memoryOnlyCount = 0;

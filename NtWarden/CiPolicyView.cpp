@@ -3,6 +3,7 @@
 #include "CiPolicyView.h"
 #include "RemoteClient.h"
 #include "TargetToken.h"
+#include "RenderPolicy.h"
 #include "LoggerView.h"
 #include <winternl.h>
 
@@ -21,15 +22,26 @@ void CiPolicyView::RefreshNow() { ScanCiPolicy(); MarkUpdated(); }
 
 void CiPolicyView::BuildWindow() { BuildCiPolicyPanel(); }
 
-void CiPolicyView::ScanCiPolicy() {
-	auto target = TargetToken::Capture();
+void CiPolicyView::ScanCiPolicy() { _started=true; _refreshRequested=true; PollAsyncResults(); }
+void CiPolicyView::PollAsyncResults() {
+ if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_refreshFuture.get(); if(result.CanPublish()) { _ciPolicy=std::move(result.Value); _refreshFailed=false; MarkUpdated(); } else if(result.Target.IsCurrent()) _refreshFailed=true; }
+  catch(const std::exception& error) { _refreshFailed=true; LoggerView::AddLog(LoggerView::UserModeLog,"CiPolicyView refresh failed: %s",error.what()); }
+ }
+ if(_refreshFuture.valid() || !_refreshRequested) return;
+ _refreshRequested=false; auto target=TargetToken::Capture();
+ _refreshFuture=std::async(std::launch::async,[target] { auto result=Collect(target); WakeUi(); return result; });
+}
+TargetResult<CiPolicyView::CiPolicyInfo> CiPolicyView::Collect(TargetToken target) {
+ TargetResult<CiPolicyInfo> result{target}; if(!target.IsCurrent()) return result; auto& _ciPolicy=result.Value;
+
 
 	uint32_t ciOptions = 0;
 	bool ok = false;
 
 	if (target.Remote) {
 		ok = RemoteClient::GetCiPolicy(ciOptions);
-		if (!ok || !target.IsCurrent()) return;
+		if (!ok || !RemoteClient::LastRequestSucceeded() || !target.IsCurrent()) return result;
 	}
 	else {
 		auto NtQSI = GetNtQSI();
@@ -57,11 +69,14 @@ void CiPolicyView::ScanCiPolicy() {
 		_ciPolicy.HvciRunning = (ciOptions & 0x100) != 0;
 	}
 
-	_ciPolicy.Scanned = true;
+	_ciPolicy.Scanned=ok;
+	result.Succeeded=ok; return result;
 }
 
 void CiPolicyView::BuildCiPolicyPanel() {
-	if (!_ciPolicy.Scanned) ScanCiPolicy();
+	PollAsyncResults();
+	ImGui::TextDisabled("%s",_refreshFuture.valid()?"Refreshing...":_refreshFailed?"Refresh failed; cached data retained. Use Refresh to retry.":" ");
+	if (!_started) ScanCiPolicy();
 	if (!_ciPolicy.Scanned) return;
 
 	Text("Code Integrity (CI) Policy Status");
@@ -115,4 +130,4 @@ void CiPolicyView::BuildCiPolicyPanel() {
 	}
 }
 
-void CiPolicyView::ResetForTargetChange() { _ciPolicy = {}; }
+void CiPolicyView::ResetForTargetChange() { _started=_refreshRequested=_refreshFailed=false; _ciPolicy = {}; }

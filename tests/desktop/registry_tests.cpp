@@ -1,5 +1,7 @@
 #include "pch.h"
 #include <stdexcept>
+#include <future>
+#include <deque>
 #define private public
 #include "RegistryView.h"
 #undef private

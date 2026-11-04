@@ -3,6 +3,8 @@
 #include "NetworkView.h"
 #include "LoggerView.h"
 #include "RemoteClient.h"
+#include "ViewResult.h"
+#include "RenderPolicy.h"
 
 using namespace ImGui;
 
@@ -27,7 +29,7 @@ namespace {
 }
 
 NetworkView::NetworkView() : ViewBase(2000) {
-	_tracker.SetTrackingFlags(_trackingFlags);
+
 }
 
 void NetworkView::RefreshNow() {
@@ -70,7 +72,7 @@ void NetworkView::BuildToolBar() {
 	SameLine(0, 12);
 	DrawUpdateIntervalToolbar("##NetworkUpdateInterval", false);
 
-	_tracker.SetTrackingFlags(_trackingFlags);
+
 }
 
 namespace {
@@ -87,7 +89,7 @@ void NetworkView::RefreshConnections() {
 	PollAsyncResults();
 	if (RemoteClient::IsRemoteMode()) {
 		// Launch async fetch if not already pending
-		if (!_remoteFetchPending) {
+		if (!_remoteFetchPending && !_localFuture.valid()) {
 			auto target = TargetToken::Capture();
 			_remoteFuture = std::async(std::launch::async, [target]() {
 				TargetResult<std::vector<ConnectionNet>> result{ target };
@@ -102,18 +104,24 @@ void NetworkView::RefreshConnections() {
 		return;
 	}
 
-	if (_resolveProcesses) {
-		_pm.EnumProcesses();
-		_processNames.clear();
-		for (const auto& process : _pm.GetProcesses())
-			_processNames.insert({ process->Id, process->GetImageName() });
-	}
-	else {
-		_processNames.clear();
-	}
-
-	auto count = _tracker.EnumConnections();
-	LoggerView::AddLog(LoggerView::UserModeLog, "EnumConnections returned with %d items!", count);
+	if (_remoteFetchPending || _localFuture.valid()) return;
+	auto target=TargetToken::Capture(); auto worker=_worker;
+	auto flags=_trackingFlags; auto resolve=_resolveProcesses;
+	_localFuture=std::async(std::launch::async,[target,worker,flags,resolve] {
+		TargetResult<LocalSnapshot> result{target};
+		if (!target.IsCurrent()) return result;
+		worker->Tracker.SetTrackingFlags(flags);
+		result.Succeeded=worker->Tracker.EnumConnections()>=0;
+		if (result.Succeeded) {
+			for (const auto& connection:worker->Tracker.GetConnections()) result.Value.Connections.push_back(std::make_shared<WinSys::Connection>(*connection));
+			if (resolve) {
+				if(!worker->Processes) worker->Processes=std::make_unique<WinSys::ProcessManager>();
+				worker->Processes->EnumProcesses();
+				for (const auto& process:worker->Processes->GetProcesses()) result.Value.Names.emplace(process->Id,process->GetImageName());
+			}
+		}
+		WakeUi(); return result;
+	});
 }
 
 void NetworkView::BuildConnectionsTable() {
@@ -143,7 +151,7 @@ void NetworkView::BuildConnectionsTable() {
 			specs->SpecsDirty = false;
 		}
 
-		const auto& connections = RemoteClient::IsRemoteMode() ? _remoteConnections : _tracker.GetConnections();
+		const auto& connections = RemoteClient::IsRemoteMode() ? _remoteConnections : _localConnections;
 		std::vector<int> visibleRows;
 		visibleRows.reserve(connections.size());
 		for (int i = 0; i < static_cast<int>(connections.size()); i++) {
@@ -271,10 +279,17 @@ uint16_t NetworkView::FormatPort(DWORD port) {
 }
 
 void NetworkView::PollAsyncResults() {
+	if (_localFuture.valid() && _localFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+		try {
+			auto result=_localFuture.get();
+			if (result.CanPublish()) { _localConnections=std::move(result.Value.Connections); _processNames=std::move(result.Value.Names); MarkUpdated(); }
+		} catch (const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog,"Connection refresh failed: %s",error.what()); }
+	}
+
 		// Check if async result is ready (non-blocking)
 		if (_remoteFetchPending && _remoteFuture.valid() &&
 			_remoteFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-			auto result = _remoteFuture.get();
+			auto result = ConsumeViewResult(_remoteFuture,"NetworkView");
 			_remoteFetchPending = false;
 			if (!result.CanPublish()) return;
 			auto& netConns = result.Value;
@@ -297,4 +312,4 @@ void NetworkView::PollAsyncResults() {
 		}
 }
 
-void NetworkView::ResetForTargetChange() { _remoteConnections.clear(); _processNames.clear(); }
+void NetworkView::ResetForTargetChange() { _worker=std::make_shared<QueryState>(); _localConnections.clear(); _remoteConnections.clear(); _processNames.clear(); }

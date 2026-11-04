@@ -6,6 +6,11 @@
 using namespace WinSys;
 
 std::vector<std::shared_ptr<ServiceInfo>> ServiceManager::EnumServices(ServiceEnumType enumType) {
+	return EnumServices(enumType, nullptr);
+}
+
+std::vector<std::shared_ptr<ServiceInfo>> ServiceManager::EnumServices(ServiceEnumType enumType, bool* succeeded) {
+	if (succeeded) *succeeded = false;
 	std::vector<std::shared_ptr<ServiceInfo>> services;
 	wil::unique_schandle hScm(::OpenSCManager(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE));
 	if (!hScm)
@@ -31,6 +36,7 @@ std::vector<std::shared_ptr<ServiceInfo>> ServiceManager::EnumServices(ServiceEn
 
 		services.push_back(std::move(svc));
 	}
+	if (succeeded) *succeeded = true;
 	return services;
 }
 

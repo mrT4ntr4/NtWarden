@@ -35,6 +35,8 @@ public:
 	WinSys::ProcessInfo* GetProcess() const;
 	void ResetForTargetChange();
 	void SetProcess(std::shared_ptr<WinSys::ProcessInfo> pi);
+	void PollAsyncResults();
+	bool HasPendingAsync() const;
 	void RefreshMemoryRegions();
 	void ForceRefreshMemoryRegions();
 	const std::vector<std::shared_ptr<WinSys::MemoryRegionItem>>& GetMemoryRegions() const;
@@ -55,6 +57,10 @@ private:
 	std::shared_ptr<WinSys::ProcessInfo> _pi;
 	std::unique_ptr<WinSys::ProcessVMTracker> _vmTracker;
 	std::vector<std::shared_ptr<WinSys::MemoryRegionItem>> _emptyRegions;
+	std::vector<std::shared_ptr<WinSys::MemoryRegionItem>> _regions;
+	std::future<TargetResult<std::vector<std::shared_ptr<WinSys::MemoryRegionItem>>>> _regionFuture;
+	std::future<TargetResult<std::vector<DllEntry>>> _moduleFuture;
+	static TargetResult<std::vector<DllEntry>> CollectModules(TargetToken target,std::shared_ptr<const WinSys::ProcessInfo> process);
 	std::vector<DllEntry> _modules;
 	std::vector<HandleEntry> _handles;
 	std::future<std::vector<HandleEntry>> _handleFuture;

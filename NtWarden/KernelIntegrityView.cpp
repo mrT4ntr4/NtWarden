@@ -4,6 +4,7 @@
 #include "LoggerView.h"
 #include "RemoteClient.h"
 #include "TargetToken.h"
+#include "RenderPolicy.h"
 #include <winternl.h>
 
 #pragma comment(lib, "Ntdll.lib")
@@ -19,17 +20,28 @@ static NtQuerySystemInformation_t GetNtQSI() {
 
 KernelIntegrityView::KernelIntegrityView() : ViewBase(0) {}
 
-void KernelIntegrityView::RefreshNow() { _scanned = false; ScanKernelIntegrity(); _scanned = true; MarkUpdated(); }
+void KernelIntegrityView::RefreshNow() { ScanKernelIntegrity(); MarkUpdated(); }
 
 void KernelIntegrityView::BuildWindow() { BuildKernelIntegrityTable(); }
 
-void KernelIntegrityView::ScanKernelIntegrity() {
-	auto target = TargetToken::Capture();
+void KernelIntegrityView::ScanKernelIntegrity() { _started=true; _refreshRequested=true; PollAsyncResults(); }
+void KernelIntegrityView::PollAsyncResults() {
+ if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_refreshFuture.get(); if(result.CanPublish()) { _kernelIntegrity=std::move(result.Value); _refreshFailed=false; MarkUpdated(); } else if(result.Target.IsCurrent()) _refreshFailed=true; }
+  catch(const std::exception& error) { _refreshFailed=true; LoggerView::AddLog(LoggerView::UserModeLog,"KernelIntegrityView refresh failed: %s",error.what()); }
+ }
+ if(_refreshFuture.valid() || !_refreshRequested) return;
+ _refreshRequested=false; auto target=TargetToken::Capture();
+ _refreshFuture=std::async(std::launch::async,[target] { auto result=Collect(target); WakeUi(); return result; });
+}
+TargetResult<std::vector<KernelIntegrityView::KernelIntegrityEntry>> KernelIntegrityView::Collect(TargetToken target) {
+ TargetResult<std::vector<KernelIntegrityEntry>> result{target}; if(!target.IsCurrent()) return result; auto& _kernelIntegrity=result.Value;
+
 
 	if (target.Remote) {
 		auto entries = RemoteClient::GetKernelIntegrity();
 		const bool ok = RemoteClient::LastRequestSucceeded();
-		if (!ok || !target.IsCurrent()) return;
+		if (!ok || !target.IsCurrent()) return result;
 		_kernelIntegrity.clear();
 		for (auto& e : entries) {
 			KernelIntegrityEntry entry;
@@ -41,17 +53,18 @@ void KernelIntegrityView::ScanKernelIntegrity() {
 			_kernelIntegrity.push_back(std::move(entry));
 		}
 	LoggerView::AddLog(LoggerView::UserModeLog, "Kernel integrity (remote): %zu functions received", _kernelIntegrity.size());
-		return;
+		result.Succeeded=true;
+		return result;
 	}
 
 	_kernelIntegrity.clear();
 
 	auto NtQSI = GetNtQSI();
-	if (!NtQSI) return;
+	if (!NtQSI) return result;
 
 	ULONG size = 0;
 	NtQSI(11, nullptr, 0, &size);
-	if (size == 0) return;
+	if (size == 0) return result;
 
 	struct RTL_PROCESS_MODULE_INFORMATION {
 		HANDLE Section;
@@ -71,10 +84,10 @@ void KernelIntegrityView::ScanKernelIntegrity() {
 	};
 
 	std::vector<BYTE> modBuf(size + 4096);
-	if (NtQSI(11, modBuf.data(), (ULONG)modBuf.size(), &size) != 0) return;
+	if (NtQSI(11, modBuf.data(), (ULONG)modBuf.size(), &size) != 0) return result;
 
 	auto* mods = (RTL_PROCESS_MODULES*)modBuf.data();
-	if (mods->NumberOfModules == 0) return;
+	if (mods->NumberOfModules == 0) return result;
 
 	auto& kernel = mods->Modules[0];
 	std::string kernelPath = (char*)kernel.FullPathName;
@@ -90,7 +103,7 @@ void KernelIntegrityView::ScanKernelIntegrity() {
 	}
 
 	HMODULE hDiskKernel = ::LoadLibraryExW(wKernelPath.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
-	if (!hDiskKernel) return;
+	if (!hDiskKernel) return result;
 
 	static const char* criticalFunctions[] = {
 		"KiSystemCall64",
@@ -126,10 +139,14 @@ void KernelIntegrityView::ScanKernelIntegrity() {
 
 	::FreeLibrary(hDiskKernel);
 	LoggerView::AddLog(LoggerView::UserModeLog, "Kernel integrity: %zu functions checked (disk-side only)", _kernelIntegrity.size());
+
+	result.Succeeded=true; return result;
 }
 
 void KernelIntegrityView::BuildKernelIntegrityTable() {
-	if (!_scanned) { ScanKernelIntegrity(); _scanned = true; }
+	PollAsyncResults();
+	ImGui::TextDisabled("%s",_refreshFuture.valid()?"Refreshing...":_refreshFailed?"Refresh failed; cached data retained. Use Refresh to retry.":" ");
+	if (!_started) ScanKernelIntegrity();
 	if (_kernelIntegrity.empty()) return;
 
 	int patchedCount = 0;
@@ -167,4 +184,4 @@ void KernelIntegrityView::BuildKernelIntegrityTable() {
 	}
 }
 
-void KernelIntegrityView::ResetForTargetChange() { _kernelIntegrity.clear(); _scanned = false; }
+void KernelIntegrityView::ResetForTargetChange() { _started=_refreshRequested=_refreshFailed=false; _kernelIntegrity.clear(); _scanned = false; }

@@ -12,6 +12,7 @@ WindowsBuildInfo WindowsVersionDetector::Detect() { return {}; }
 SymbolHelper::SymbolHelper() {}
 SymbolHelper::SymbolHelper(HANDLE) {}
 SymbolHelper::~SymbolHelper() {}
+DWORD64 SymbolHelper::GetSymbolAddressFromName(DWORD64,const wchar_t*) { return 0; }
 bool SymbolHelper::LoadSymbolsFromPdb(const std::wstring&, const wchar_t*, DWORD64, DWORD) { return false; }
 std::wstring SymbolHelper::DownloadPdb(const std::wstring&, const std::wstring&) { return {}; }
 std::wstring SymbolHelper::DownloadPdbBySignature(const GUID&, DWORD, const char*, const std::wstring&) { return {}; }

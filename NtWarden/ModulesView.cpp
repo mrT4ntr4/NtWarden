@@ -17,6 +17,7 @@
 #include "LolDriversDb.h"
 #include <bcrypt.h>
 #include <thread>
+#include "RenderPolicy.h"
 
 #pragma comment(lib,"Version.lib")
 #pragma comment(lib,"Bcrypt.lib")
@@ -33,22 +34,31 @@ void ModulesView::RefreshNow() {
 	MarkUpdated();
 }
 
-void ModulesView::RefreshModules() {
-	const auto target = TargetToken::Capture();
-	bool ok = false;
-	auto entries = target.Remote ? RemoteClient::GetModuleSnapshot() : DriverHelper::GetModuleSnapshot(&ok);
-	if (target.Remote) ok = RemoteClient::LastRequestSucceeded();
-	if (!ok || !target.IsCurrent()) return;
-	_modules.clear(); _selectedModule.reset();
-	for (auto& entry : entries) {
-		auto row = std::make_shared<ModuleRow>();
-		row->Name = entry.Name; row->FullPath = entry.FullPath;
-		row->ImageBase = entry.ImageBase; row->ImageSize = entry.ImageSize;
-		row->LoadOrderIndex = entry.LoadOrderIndex;
-		_modules.push_back(std::move(row));
-	}
+std::wstring StringToWstring(const std::string& str);
 
-	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu kernel modules", _modules.size());
+void ModulesView::RefreshModules() {
+	PollByovdResult(); if (_refreshFuture.valid()) return;
+	auto target=TargetToken::Capture(); auto cache=_companyCache;
+	_refreshFuture=std::async(std::launch::async,[target,cache] {
+		TargetResult<std::vector<std::shared_ptr<ModuleRow>>> result{target};
+		if(!target.IsCurrent()) return result;
+		bool ok=false; auto entries=target.Remote ? RemoteClient::GetModuleSnapshot() : DriverHelper::GetModuleSnapshot(&ok);
+		if(target.Remote) ok=RemoteClient::LastRequestSucceeded();
+		if(!ok) return result;
+		for(auto& entry:entries) {
+			auto row=std::make_shared<ModuleRow>(); row->Name=entry.Name; row->FullPath=entry.FullPath;
+			row->ImageBase=entry.ImageBase; row->ImageSize=entry.ImageSize; row->LoadOrderIndex=entry.LoadOrderIndex;
+			if(!target.Remote) {
+				auto path=StringToWstring(row->FullPath);
+				auto found=cache->find(path);
+				if(found==cache->end()) { if(cache->size()>=512) cache->erase(cache->begin()); found=cache->emplace(path,GetCompanyName(path)).first; }
+				row->Company=found->second;
+			}
+			result.Value.push_back(std::move(row));
+		}
+		result.Succeeded=true; WakeUi(); return result;
+	});
+	MarkUpdated();
 }
 
 void ModulesView::BuildWindow()
@@ -333,6 +343,11 @@ void ModulesView::RunByovdScan() {
 }
 
 void ModulesView::PollByovdResult() {
+	if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+		try { auto result=_refreshFuture.get(); if(result.CanPublish()) {
+			_modules=std::move(result.Value); _selectedModule.reset(); MarkUpdated();
+		}} catch(const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog,"Module refresh failed: %s",error.what()); }
+	}
 	if (_byovdScanning && _byovdFuture.valid() &&
 		_byovdFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
 		auto results = _byovdFuture.get();
@@ -462,7 +477,7 @@ void ModulesView::BuildTable()
 				}
 
 				std::wstring path = NormalizeDisplayPath(StringToWstring(s->FullPath));
-				CString corp_name = GetCompanyName(path).c_str();
+				CString corp_name = s->Company.c_str();
 				bool is_microsoft = !corp_name.Find(L"Microsoft");
 
 				if (is_microsoft)
@@ -567,4 +582,4 @@ void ModulesView::BuildTable()
 	}
 }
 
-void ModulesView::ResetForTargetChange() { _modules.clear(); _selectedModule.reset(); _byovdScanned = false; }
+void ModulesView::ResetForTargetChange() { _companyCache=std::make_shared<std::unordered_map<std::wstring,std::wstring>>(); _modules.clear(); _selectedModule.reset(); _byovdScanned = false; }

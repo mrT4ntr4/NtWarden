@@ -4,6 +4,7 @@
 #include "LoggerView.h"
 #include "RemoteClient.h"
 #include "TargetToken.h"
+#include "RenderPolicy.h"
 #include <winternl.h>
 
 using namespace ImGui;
@@ -21,28 +22,46 @@ void DseStatusView::RefreshNow() { ScanDseStatus(); MarkUpdated(); }
 
 void DseStatusView::BuildWindow() { BuildDsePanel(); }
 
-void DseStatusView::DecodeDseInfo(unsigned long ciOptions, unsigned long secureBootReg, unsigned long vbsReg) {
-	_dseInfo.CodeIntegrityOptions = ciOptions;
-	_dseInfo.DseEnabled = (ciOptions & 0x01) != 0;
-	_dseInfo.TestSigningEnabled = (ciOptions & 0x02) != 0;
-	_dseInfo.HvciEnabled = (ciOptions & 0x100) != 0;
-	_dseInfo.SecureBootEnabled = (secureBootReg != 0xFFFFFFFF) ? (secureBootReg != 0) : false;
-	_dseInfo.VbsEnabled = (vbsReg != 0xFFFFFFFF) ? (vbsReg != 0) : false;
-	_dseInfo.Scanned = true;
+void DseStatusView::DecodeDseInfo(unsigned long ciOptions,unsigned long secureBootReg,unsigned long vbsReg) { _dseInfo=Decode(ciOptions,secureBootReg,vbsReg); }
+DseStatusView::DseInfo DseStatusView::Decode(unsigned long ciOptions,unsigned long secureBootReg,unsigned long vbsReg) {
+ DseInfo result;
+
+	result.CodeIntegrityOptions = ciOptions;
+	result.DseEnabled = (ciOptions & 0x01) != 0;
+	result.TestSigningEnabled = (ciOptions & 0x02) != 0;
+	result.HvciEnabled = (ciOptions & 0x100) != 0;
+	result.SecureBootEnabled = (secureBootReg != 0xFFFFFFFF) ? (secureBootReg != 0) : false;
+	result.VbsEnabled = (vbsReg != 0xFFFFFFFF) ? (vbsReg != 0) : false;
+	result.Scanned = true;
+
+ return result;
 }
 
-void DseStatusView::ScanDseStatus() {
-	auto target = TargetToken::Capture();
+void DseStatusView::ScanDseStatus() { _started=true; _refreshRequested=true; PollAsyncResults(); }
+void DseStatusView::PollAsyncResults() {
+ if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_refreshFuture.get(); if(result.CanPublish()) { _dseInfo=std::move(result.Value); _refreshFailed=false; MarkUpdated(); } else if(result.Target.IsCurrent()) _refreshFailed=true; }
+  catch(const std::exception& error) { _refreshFailed=true; LoggerView::AddLog(LoggerView::UserModeLog,"DseStatusView refresh failed: %s",error.what()); }
+ }
+ if(_refreshFuture.valid() || !_refreshRequested) return;
+ _refreshRequested=false; auto target=TargetToken::Capture();
+ _refreshFuture=std::async(std::launch::async,[target] { auto result=Collect(target); WakeUi(); return result; });
+}
+TargetResult<DseStatusView::DseInfo> DseStatusView::Collect(TargetToken target) {
+ TargetResult<DseInfo> result{target}; if(!target.IsCurrent()) return result; auto& _dseInfo=result.Value;
+
 	if (target.Remote) {
 		DseStatusNet net{};
-		if (RemoteClient::GetDseStatus(net) && target.IsCurrent())
-			DecodeDseInfo(net.gCiOptionsValue, net.SecureBootRegValue, net.VbsRegValue);
-		return;
+		if (RemoteClient::GetDseStatus(net) && RemoteClient::LastRequestSucceeded()) {
+			_dseInfo=Decode(net.gCiOptionsValue,net.SecureBootRegValue,net.VbsRegValue); result.Succeeded=true;
+		}
+		return result;
 	}
 
 	_dseInfo = {};
 	unsigned long ciOptions = 0;
 	auto NtQSI = GetNtQSI();
+	if(!NtQSI) return result;
 	if (NtQSI) {
 		struct SYSTEM_CODEINTEGRITY_INFORMATION {
 			ULONG Length;
@@ -50,8 +69,8 @@ void DseStatusView::ScanDseStatus() {
 		} ciInfo{};
 		ciInfo.Length = sizeof(ciInfo);
 		ULONG retLen = 0;
-		if (NtQSI(103, &ciInfo, sizeof(ciInfo), &retLen) == 0)
-			ciOptions = ciInfo.CodeIntegrityOptions;
+		if (NtQSI(103, &ciInfo, sizeof(ciInfo), &retLen) != 0) return result;
+		ciOptions = ciInfo.CodeIntegrityOptions;
 	}
 
 	unsigned long secureBootReg = 0xFFFFFFFF;
@@ -71,11 +90,15 @@ void DseStatusView::ScanDseStatus() {
 		::RegCloseKey(hKey);
 	}
 
-	DecodeDseInfo(ciOptions, secureBootReg, vbsReg);
+	_dseInfo=Decode(ciOptions,secureBootReg,vbsReg);
+
+	result.Succeeded=true; return result;
 }
 
 void DseStatusView::BuildDsePanel() {
-	if (!_dseInfo.Scanned) ScanDseStatus();
+	PollAsyncResults();
+	ImGui::TextDisabled("%s",_refreshFuture.valid()?"Refreshing...":_refreshFailed?"Refresh failed; cached data retained. Use Refresh to retry.":" ");
+	if (!_started) ScanDseStatus();
 	if (!_dseInfo.Scanned) return;
 
 	Text("Driver Signature Enforcement (DSE) Status");
@@ -108,4 +131,4 @@ void DseStatusView::BuildDsePanel() {
 		TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "System is well-protected: DSE + Secure Boot active.");
 }
 
-void DseStatusView::ResetForTargetChange() { _dseInfo = {}; }
+void DseStatusView::ResetForTargetChange() { _started=_refreshRequested=_refreshFailed=false; _dseInfo = {}; }

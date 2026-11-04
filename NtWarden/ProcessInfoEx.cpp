@@ -13,8 +13,12 @@
 #include <thread>
 #include <mutex>
 #include <unordered_map>
+#include "UiWork.h"
+#include "CompletedCache.h"
+#include "TargetToken.h"
+#include "ProcessIdentity.h"
 
-std::pair<ImVec4, ImVec4> ProcessInfoEx::GetColors(WinSys::ProcessManager& pm) const
+std::pair<ImVec4, ImVec4> ProcessInfoEx::GetColors() const
 {
 	using namespace ImGui;
 	auto& colors = Globals::Get().GetSettings().ProcessColors;
@@ -25,7 +29,7 @@ std::pair<ImVec4, ImVec4> ProcessInfoEx::GetColors(WinSys::ProcessManager& pm) c
 	if (colors[Settings::NewObjects].Enabled && IsNew())
 		return { colors[Settings::NewObjects].Color, colors[Settings::NewObjects].TextColor };
 
-	auto attributes = GetAttributes(pm);
+	auto attributes = GetAttributes();
 	if (colors[Settings::Manageed].Enabled && (attributes & ProcessAttributes::Managed) == ProcessAttributes::Managed)
 		return { colors[Settings::Manageed].Color, colors[Settings::Manageed].TextColor };
 	if (colors[Settings::Immersive].Enabled && (attributes & ProcessAttributes::Immersive) == ProcessAttributes::Immersive)
@@ -42,13 +46,11 @@ std::pair<ImVec4, ImVec4> ProcessInfoEx::GetColors(WinSys::ProcessManager& pm) c
 	return { ImVec4(-1, 0, 0, 0), ImVec4() };
 }
 
-ProcessAttributes ProcessInfoEx::GetAttributes(WinSys::ProcessManager& pm) const
+ProcessAttributes ProcessInfoEx::GetAttributes() const
 {
 	ConsumeMetadataResult();
 	if (_attributes == ProcessAttributes::NotComputed) {
-		auto parent = pm.GetProcessById(_pi->ParentId);
-		bool parentIsServices = parent && ::_wcsicmp(parent->GetImageName().c_str(), L"services.exe") == 0;
-		StartMetadataLoad(parentIsServices);
+		StartMetadataLoad(_parentIsServices);
 		return ProcessAttributes::None;
 	}
 	return _attributes;
@@ -58,7 +60,7 @@ const std::wstring& ProcessInfoEx::UserName() const
 {
 	ConsumeMetadataResult();
 	if (_username.empty())
-		StartMetadataLoad(false);
+		StartMetadataLoad(_parentIsServices);
 	return _username;
 }
 
@@ -237,7 +239,7 @@ namespace {
 		ProcessAttributes Attributes{ ProcessAttributes::None };
 	};
 
-	ProcessMetadataResult LoadProcessMetadata(DWORD pid, const std::wstring& nativeImagePath, bool parentIsServices) {
+	ProcessMetadataResult LoadProcessMetadata(DWORD pid, int64_t created, const std::wstring& nativeImagePath, bool parentIsServices) {
 		ProcessMetadataResult result;
 		result.Attributes = ProcessAttributes::None;
 
@@ -248,6 +250,7 @@ namespace {
 			? nullptr
 			: WinSys::Process::OpenById(pid, WinSys::ProcessAccessMask::QueryInformation | WinSys::ProcessAccessMask::QueryLimitedInformation);
 
+		if(process && pid>4 && !MatchesProcessIdentity(process->GetHandle(),created)) process.reset();
 		if (process) {
 			result.UserName = process->GetUserNameW();
 		}
@@ -291,12 +294,38 @@ struct ProcessInfoEx::MetadataTaskState {
 	ProcessMetadataResult Result;
 };
 
+struct ProcessInfoEx::GeneralTaskState {
+	std::atomic<bool> Ready{false};
+	GeneralDetails Result;
+};
+const ProcessInfoEx::GeneralDetails* ProcessInfoEx::Details() const {
+	if (_generalTask) return _generalTask->Ready.load(std::memory_order_acquire) ? &_generalTask->Result : nullptr;
+	if (RemoteClient::IsRemoteMode()) return nullptr;
+	auto task=std::make_shared<GeneralTaskState>(); auto target=TargetToken::Capture(); auto pid=_pi->Id; auto created=_pi->CreateTime;
+	auto key=std::to_wstring(target.Generation)+L":general:"+std::to_wstring(pid)+L":"+std::to_wstring(created);
+	if (!MetadataWorkers().Submit(std::move(key),[task,target,pid,created] {
+		try {
+			auto process=target.IsCurrent() ? WinSys::Process::OpenById(pid,WinSys::ProcessAccessMask::QueryLimitedInformation) : nullptr;
+			if(process && MatchesProcessIdentity(process->GetHandle(),created)) {
+				auto& detail=task->Result; detail.Available=true; detail.CommandLine=process->GetCommandLine();
+				detail.Integrity=static_cast<int>(process->GetIntegrityLevel()); detail.Elevated=process->IsElevated();
+				detail.Wow64=process->IsWow64Process(); detail.Managed=process->IsManaged(); detail.Immersive=process->IsImmersive();
+				auto protection=process->GetProtection(); if(protection) detail.Protection=protection->Level;
+				detail.Priority=static_cast<int>(process->GetPriorityClass()); detail.MemoryPriority=process->GetMemoryPriority(); detail.IoPriority=static_cast<int>(process->GetIoPriority());
+			}
+		} catch(...) {}
+		task->Ready.store(true,std::memory_order_release);
+	})) return nullptr;
+	_generalTask=std::move(task); return nullptr;
+}
+
 void ProcessInfoEx::ConsumeMetadataResult() const {
 	if (!_metadataTask || !_metadataTask->Ready.load(std::memory_order_acquire))
 		return;
 
 	auto task = _metadataTask;
 	_metadataTask.reset();
+	_metadataComplete = true;
 
 	if (_executablePath.empty())
 		_executablePath = task->Result.ExecutablePath;
@@ -307,7 +336,7 @@ void ProcessInfoEx::ConsumeMetadataResult() const {
 }
 
 void ProcessInfoEx::StartMetadataLoad(bool parentIsServices) const {
-	if (_metadataTask)
+	if (_metadataTask || _metadataComplete || RemoteClient::IsRemoteMode())
 		return;
 	if (_attributes != ProcessAttributes::NotComputed && !_username.empty() && !_executablePath.empty())
 		return;
@@ -316,17 +345,21 @@ void ProcessInfoEx::StartMetadataLoad(bool parentIsServices) const {
 	auto task = _metadataTask;
 	DWORD pid = _pi->Id;
 	auto nativePath = _pi->GetNativeImagePath();
-	std::thread([task, pid, nativePath = std::move(nativePath), parentIsServices]() mutable {
-		task->Result = LoadProcessMetadata(pid, nativePath, parentIsServices);
-		task->Ready.store(true, std::memory_order_release);
-		}).detach();
+	auto target=TargetToken::Capture(); auto created=_pi->CreateTime;
+	auto key=std::to_wstring(target.Generation)+L":meta:"+std::to_wstring(pid)+L":"+std::to_wstring(created);
+	if (!MetadataWorkers().Submit(std::move(key), [task,pid,created,target,nativePath=std::move(nativePath),parentIsServices]() mutable {
+		try {
+			if (target.IsCurrent()) task->Result=LoadProcessMetadata(pid,created,nativePath,parentIsServices);
+		} catch (...) {}
+		task->Ready.store(true,std::memory_order_release);
+	})) _metadataTask.reset();
 }
 
 const std::wstring& ProcessInfoEx::GetExecutablePath() const
 {
 	ConsumeMetadataResult();
 	if (_executablePath.empty() && _pi->Id != 0)
-		StartMetadataLoad(false);
+		StartMetadataLoad(_parentIsServices);
 	return _executablePath;
 }
 
@@ -337,12 +370,19 @@ namespace {
 	struct SharedIconEntry {
 		enum class State { Loading, Ready, Failed };
 		State LoadState{ State::Loading };
+		uint64_t Touched=0;
 		CComPtr<ID3D11ShaderResourceView> SRV;
 		std::shared_ptr<ProcessInfoEx::IconTaskState> Task;
 	};
 
 	std::mutex g_iconCacheMutex;
 	std::unordered_map<std::wstring, std::shared_ptr<SharedIconEntry>> g_iconCache;
+	bool TryFinalizeIconEntry(SharedIconEntry& entry);
+	uint64_t g_iconClock=0;
+	bool ReserveIconEntry() {
+		for(auto& [key,entry]:g_iconCache) TryFinalizeIconEntry(*entry);
+		return ReserveCompletedCacheEntry(g_iconCache,512,[](const auto& entry) { return entry->LoadState==SharedIconEntry::State::Loading; },[](const auto& entry) { return entry->Touched; });
+	}
 
 	// Try to finalize a cache entry that's still loading (must be called on main thread)
 	bool TryFinalizeIconEntry(SharedIconEntry& entry) {
@@ -418,7 +458,7 @@ ID3D11ShaderResourceView* ProcessInfoEx::Icon(bool allowCreate) const
 	// Build cache key from resolved path (normalized to lowercase)
 	std::wstring cacheKey;
 	if (!path.empty()) {
-		cacheKey = path;
+		cacheKey = std::to_wstring(RemoteClient::GetSessionGeneration())+L":"+path;
 		for (auto& c : cacheKey) c = towlower(c);
 	}
 
@@ -431,24 +471,26 @@ ID3D11ShaderResourceView* ProcessInfoEx::Icon(bool allowCreate) const
 			auto it = g_iconCache.find(cacheKey);
 			if (it != g_iconCache.end()) {
 				entry = it->second;
+				entry->Touched=++g_iconClock;
 				// Finalize under the lock so only one caller creates D3D resources
 				if (entry->LoadState == SharedIconEntry::State::Loading)
 					TryFinalizeIconEntry(*entry);
 				finalState = entry->LoadState;
 			}
-			else if (allowCreate) {
+			else if (allowCreate && ReserveIconEntry()) {
 				// First request for this path — create cache entry and start loading
 				entry = std::make_shared<SharedIconEntry>();
 				entry->Task = std::make_shared<IconTaskState>();
 				g_iconCache[cacheKey] = entry;
+				entry->Touched=++g_iconClock;
 
 				auto task = entry->Task;
 				DWORD pid = _pi->Id;
 				auto nativePathCopy = _pi->GetNativeImagePath();
-				std::thread([task, pid, nativePathCopy = std::move(nativePathCopy)]() mutable {
-					task->Result = LoadProcessIconPixels(pid, nativePathCopy);
-					task->Ready.store(true, std::memory_order_release);
-					}).detach();
+				if (!MetadataWorkers().Submit(L"icon:"+cacheKey,[task,pid,nativePathCopy=std::move(nativePathCopy)]() mutable {
+					try { task->Result=LoadProcessIconPixels(0,nativePathCopy); } catch(...) {}
+					task->Ready.store(true,std::memory_order_release);
+				})) { g_iconCache.erase(cacheKey); return nullptr; }
 
 				_iconState = IconLoadState::Loading;
 				return nullptr;
@@ -483,10 +525,15 @@ ID3D11ShaderResourceView* ProcessInfoEx::Icon(bool allowCreate) const
 		_iconFallbackTask = task;
 		DWORD pid = _pi->Id;
 		auto nativePathCopy = _pi->GetNativeImagePath();
-		std::thread([task, pid, nativePathCopy = std::move(nativePathCopy)]() mutable {
-			task->Result = LoadProcessIconPixels(pid, nativePathCopy);
-			task->Ready.store(true, std::memory_order_release);
-			}).detach();
+		auto target=TargetToken::Capture(); auto created=_pi->CreateTime;
+		auto key=std::to_wstring(target.Generation)+L":icon-pid:"+std::to_wstring(pid)+L":"+std::to_wstring(created);
+		if(!MetadataWorkers().Submit(std::move(key),[task,pid,created,target,nativePathCopy=std::move(nativePathCopy)]() mutable {
+			try {
+				if(target.IsCurrent()) { auto process=WinSys::Process::OpenById(pid,WinSys::ProcessAccessMask::QueryLimitedInformation);
+					if(process && MatchesProcessIdentity(process->GetHandle(),created)) task->Result=LoadProcessIconPixels(0,process->GetFullImageName()); }
+			} catch(...) {}
+			task->Ready.store(true,std::memory_order_release);
+		})) { _iconFallbackTask.reset(); _iconState=IconLoadState::NotRequested; }
 	}
 
 	// Check if per-instance fallback task completed
@@ -538,4 +585,19 @@ ID3D11ShaderResourceView* ProcessInfoEx::Icon(bool allowCreate) const
 	}
 
 	return nullptr;
+}
+
+void ProcessInfoEx::ShutdownWorkersAndIcons() {
+	MetadataWorkers().Shutdown();
+	std::lock_guard lock(g_iconCacheMutex); g_iconCache.clear();
+}
+
+void ProcessInfoEx::InvalidateIconCache() {
+	std::lock_guard lock(g_iconCacheMutex);
+	std::erase_if(g_iconCache,[](auto& item) { TryFinalizeIconEntry(*item.second); return item.second->LoadState!=SharedIconEntry::State::Loading; });
+}
+void ProcessInfoEx::ResetMetadata() {
+	_generalTask.reset(); _metadataTask.reset(); _metadataComplete=false;
+	_executablePath.clear(); _username.clear(); _attributes=ProcessAttributes::NotComputed;
+	_iconFallbackTask.reset(); m_spIcon.Release(); _iconState=IconLoadState::NotRequested;
 }

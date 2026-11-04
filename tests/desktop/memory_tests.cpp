@@ -12,6 +12,7 @@ static int localReads;
 static bool remoteMode = true;
 static uint64_t epoch = 1;
 static bool requestSucceeded;
+void SetDesktopRemoteMode(bool value) { remoteMode=value; ++epoch; }
 void AdvanceDesktopEpoch() { ++epoch; }
 void SetDesktopRequestSuccess(bool value) { requestSucceeded = value; }
 bool RemoteClient::IsConnected() { return false; }

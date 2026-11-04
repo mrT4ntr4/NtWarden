@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <algorithm>
 #include <future>
+#include "RenderPolicy.h"
 
 #pragma comment(lib, "Ntdll.lib")
 
@@ -60,8 +61,7 @@ namespace {
 
 ProcessProperties::ProcessProperties(std::string name, std::shared_ptr<WinSys::ProcessInfo> pi) 
 	: WindowProperties(std::move(name)), _pi(std::move(pi)) {
-	if (!_target.Remote && _target.IsCurrent())
-		_vmTracker = std::make_unique<WinSys::ProcessVMTracker>(_pi->Id);
+
 }
 
 WinSys::ProcessInfo* ProcessProperties::GetProcess() const {
@@ -69,57 +69,70 @@ WinSys::ProcessInfo* ProcessProperties::GetProcess() const {
 }
 
 void ProcessProperties::ResetForTargetChange() {
-	_valid = false; WindowOpen = false; _vmTracker.reset(); _modules.clear(); _handles.clear();
+	_valid = false; WindowOpen = false; _vmTracker.reset(); _regions.clear(); _modules.clear(); _handles.clear();
 }
 
 void ProcessProperties::SetProcess(std::shared_ptr<WinSys::ProcessInfo> pi) {
 	if (pi->Key != _pi->Key) return;
 	_pi = std::move(pi);
-	if (!_target.Remote && _target.IsCurrent())
-		_vmTracker = std::make_unique<WinSys::ProcessVMTracker>(_pi->Id);
-	_lastRegionRefreshTick = 0;
-	_lastModuleRefreshTick = 0;
+
+
 }
 
+void ProcessProperties::PollAsyncResults() {
+ RefreshHandles();
+ if(_regionFuture.valid() && _regionFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_regionFuture.get(); if(_valid && result.CanPublish()) _regions=std::move(result.Value); }
+  catch(const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog,"Region refresh failed: %s",error.what()); }
+ }
+ if(_moduleFuture.valid() && _moduleFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_moduleFuture.get(); if(_valid && result.CanPublish()) _modules=std::move(result.Value); }
+  catch(const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog,"DLL refresh failed: %s",error.what()); }
+ }
+}
+bool ProcessProperties::HasPendingAsync() const { return _handleRefreshPending || _regionFuture.valid() || _moduleFuture.valid(); }
 void ProcessProperties::RefreshMemoryRegions() {
-	if (_vmTracker == nullptr || !_vmTracker->IsValid())
-		return;
-
-	auto now = ::GetTickCount64();
-	if (_lastRegionRefreshTick != 0 && now - _lastRegionRefreshTick < 1500)
-		return;
-
-	_lastRegionRefreshTick = now;
-	_vmTracker->EnumRegions();
+ PollAsyncResults();
+ if(!_valid || _target.Remote || !_target.IsCurrent() || _regionFuture.valid()) return;
+ auto now=::GetTickCount64(); if(_lastRegionRefreshTick && now-_lastRegionRefreshTick<1500) return;
+ _lastRegionRefreshTick=now;
+ auto target=_target; auto pid=_pi->Id; auto created=_pi->CreateTime;
+ _regionFuture=std::async(std::launch::async,[target,pid,created] {
+  TargetResult<std::vector<std::shared_ptr<WinSys::MemoryRegionItem>>> result{target};
+  if(!target.IsCurrent()) return result;
+  auto process=WinSys::Process::OpenById(pid,WinSys::ProcessAccessMask::QueryInformation | WinSys::ProcessAccessMask::VmRead);
+  if(!process || !MatchesProcessIdentity(process->GetHandle(),created)) return result;
+  HANDLE ownedHandle=nullptr;
+  if(!::DuplicateHandle(::GetCurrentProcess(),process->GetHandle(),::GetCurrentProcess(),&ownedHandle,0,FALSE,DUPLICATE_SAME_ACCESS)) return result;
+  WinSys::ProcessVMTracker tracker(ownedHandle);
+  tracker.EnumRegions();
+  for(auto& region:tracker.GetRegions()) result.Value.push_back(std::make_shared<WinSys::MemoryRegionItem>(*region));
+  result.Succeeded=tracker.IsValid(); WakeUi(); return result;
+ });
 }
-
-void ProcessProperties::ForceRefreshMemoryRegions() {
-	if (_vmTracker == nullptr || !_vmTracker->IsValid())
-		return;
-
-	_lastRegionRefreshTick = ::GetTickCount64();
-	_vmTracker->EnumRegions();
-}
-
-const std::vector<std::shared_ptr<WinSys::MemoryRegionItem>>& ProcessProperties::GetMemoryRegions() const {
-	return _vmTracker ? _vmTracker->GetRegions() : _emptyRegions;
-}
+void ProcessProperties::ForceRefreshMemoryRegions() { _lastRegionRefreshTick=0; RefreshMemoryRegions(); }
+const std::vector<std::shared_ptr<WinSys::MemoryRegionItem>>& ProcessProperties::GetMemoryRegions() const { return _regions; }
 
 void ProcessProperties::RefreshModules() {
-	if (!_valid || _target.Remote || !_target.IsCurrent()) return;
-	auto now = ::GetTickCount64();
-	if (_lastModuleRefreshTick != 0 && now - _lastModuleRefreshTick < 1500)
-		return;
+ PollAsyncResults();
+ if(!_valid || _target.Remote || !_target.IsCurrent() || _moduleFuture.valid()) return;
+ auto now=::GetTickCount64(); if(_lastModuleRefreshTick && now-_lastModuleRefreshTick<1500) return;
+ _lastModuleRefreshTick=now;
+ auto target=_target; auto process=std::make_shared<WinSys::ProcessInfo>(*_pi);
+ _moduleFuture=std::async(std::launch::async,[target,process] { return CollectModules(target,process); });
+}
+TargetResult<std::vector<ProcessProperties::DllEntry>> ProcessProperties::CollectModules(TargetToken target,std::shared_ptr<const WinSys::ProcessInfo> process) {
+ TargetResult<std::vector<DllEntry>> result{target}; if(!target.IsCurrent()) return result;
+ auto handle=WinSys::Process::OpenById(process->Id,WinSys::ProcessAccessMask::QueryLimitedInformation);
+ if(!handle || !MatchesProcessIdentity(handle->GetHandle(),process->CreateTime)) return result;
+	result.Value.clear();
 
-	_lastModuleRefreshTick = now;
-	_modules.clear();
-
-	HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, _pi->Id);
+	HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, process->Id);
 	if (snapshot == INVALID_HANDLE_VALUE)
-		return;
+		return result;
 
 	std::wstring processDir;
-	auto imagePath = _pi->GetNativeImagePath();
+	auto imagePath = process->GetNativeImagePath();
 	if (!imagePath.empty()) {
 		std::filesystem::path p(imagePath);
 		processDir = p.parent_path().native();
@@ -142,11 +155,13 @@ void ProcessProperties::RefreshModules() {
 			entry.SideLoadCandidate = entry.ExistsOnDisk && appLocal && !IsWindowsPath(modulePath) &&
 				LooksLikeSystemDllName(std::filesystem::path(modulePath).filename().native());
 
-			_modules.push_back(std::move(entry));
+			result.Value.push_back(std::move(entry));
 		} while (::Module32NextW(snapshot, &me));
 	}
 
+	auto error=::GetLastError();
 	::CloseHandle(snapshot);
+	result.Succeeded=error==ERROR_NO_MORE_FILES; WakeUi(); return result;
 }
 
 void ProcessProperties::ForceRefreshModules() {

@@ -25,9 +25,19 @@ void LifecycleChecks() {
  NdisView adapters;
  adapters._adapters.emplace_back();
  adapters.RefreshNow();
+ adapters._refreshFuture.wait(); adapters.PollAsyncResults();
  if (adapters._adapters.size() != 1) throw std::runtime_error("failed remote refresh must retain cached adapter rows");
- SetDesktopRequestSuccess(true); adapters.RefreshNow();
+ SetDesktopRequestSuccess(true); adapters.RefreshNow(); adapters._refreshFuture.wait(); adapters.PollAsyncResults();
  if (!adapters._adapters.empty()) throw std::runtime_error("successful empty adapter response must replace old rows");
+ SetDesktopRequestSuccess(true);
+ std::promise<TargetResult<NdisView::Snapshot>> delayed;
+ auto previousTarget=TargetToken::Capture(); adapters._refreshFuture=delayed.get_future();
+ AdvanceDesktopEpoch(); adapters.ResetForTargetChange(); adapters.RefreshNow();
+ if(!adapters._refreshRequested || !adapters._refreshFuture.valid()) throw std::runtime_error("new target initial refresh must queue behind retained old work");
+ delayed.set_value({previousTarget,{},true}); adapters.PollAsyncResults();
+ if(!adapters._refreshFuture.valid() || adapters._refreshRequested) throw std::runtime_error("hidden old completion must launch one queued newest-target fetch");
+ adapters._refreshFuture.wait(); adapters.PollAsyncResults();
+ if(adapters._refreshFuture.valid() || !adapters._adapters.empty()) throw std::runtime_error("new target queued initial result must drain");
  SetDesktopRequestSuccess(false);
 
  IrpDispatchView irp;

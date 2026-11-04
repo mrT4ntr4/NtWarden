@@ -1,4 +1,5 @@
 #include "pch.h"
+#include <mutex>
 #include "ProcessManager.h"
 #include "Keys.h"
 #include "ProcessInfo.h"
@@ -60,10 +61,13 @@ struct ProcessManager::Impl {
 
 	Impl() {
 		::QueryPerformanceFrequency(&_perfFrequency);
-		if (_totalProcessors == 0) {
+		// Independent view workers may construct their private managers together.
+		static std::once_flag systemInitialized;
+		std::call_once(systemInitialized,[] {
 			_totalProcessors = ::GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-			_isElevated = Process::OpenById(::GetCurrentProcessId())->IsElevated();
-		}
+			auto process=Process::OpenById(::GetCurrentProcessId());
+			_isElevated = process && process->IsElevated();
+		});
 	}
 
 	size_t EnumProcesses(bool includeThreads, uint32_t pid, size_t extraProcessBytes, size_t extraThreadBytes);

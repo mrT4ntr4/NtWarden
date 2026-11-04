@@ -3,6 +3,7 @@
 #include "IPCView.h"
 #include "RemoteClient.h"
 #include "TargetToken.h"
+#include "RenderPolicy.h"
 #include "LoggerView.h"
 
 #include <algorithm>
@@ -36,7 +37,6 @@ namespace {
 }
 
 IPCView::IPCView() : ViewBase(0) {
-	Refresh();
 }
 
 void IPCView::RefreshNow() {
@@ -45,6 +45,11 @@ void IPCView::RefreshNow() {
 }
 
 void IPCView::BuildWindow() {
+	if(_refreshFuture.valid()) ImGui::TextDisabled("Refreshing...");
+	else if(_refreshFailed) ImGui::TextDisabled("Refresh failed; cached data retained. Use Refresh to retry.");
+	else ImGui::TextUnformatted(" ");
+	PollAsyncResults();
+	if (!_started) { _started=true; Refresh(); }
 	BuildToolBar();
 	if (BeginTabBar("IpcTabBar")) {
 		if (BeginTabItem("RPC Endpoints")) {
@@ -63,16 +68,30 @@ void IPCView::BuildToolBar() {
 	DrawFilterToolbar();
 }
 
-void IPCView::Refresh() {
-	auto target = TargetToken::Capture();
+void IPCView::Refresh() { _refreshRequested=true; PollAsyncResults(); }
+void IPCView::PollAsyncResults() {
+ if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_refreshFuture.get(); if(result.CanPublish()) { _rpcEndpoints=std::move(result.Value._rpcEndpoints); _namedPipes=std::move(result.Value._namedPipes); _refreshFailed=false; MarkUpdated(); } else if(result.Target.IsCurrent()) _refreshFailed=true; }
+  catch(const std::exception& error) { _refreshFailed=true; LoggerView::AddLog(LoggerView::UserModeLog,"IPCView refresh failed: %s",error.what()); }
+ }
+ if(_refreshFuture.valid() || !_refreshRequested) return;
+ _refreshRequested=false; auto target=TargetToken::Capture();
+ _refreshFuture=std::async(std::launch::async,[target] { auto result=Collect(target); WakeUi(); return result; }); MarkUpdated();
+}
+
+TargetResult<IPCView::Snapshot> IPCView::Collect(TargetToken target) {
+	TargetResult<Snapshot> result{target};
+	if (!target.IsCurrent()) return result;
+	auto& _rpcEndpoints=result.Value._rpcEndpoints;
+	auto& _namedPipes=result.Value._namedPipes;
 
 	if (target.Remote) {
 		auto remoteRpc = RemoteClient::GetRpcEndpoints();
 		const bool firstOk = RemoteClient::LastRequestSucceeded();
-		if (!firstOk || !target.IsCurrent()) return;
+		if (!firstOk || !target.IsCurrent()) return result;
 		auto remotePipes = RemoteClient::GetNamedPipes();
 		const bool secondOk = RemoteClient::LastRequestSucceeded();
-		if (!secondOk || !target.IsCurrent()) return;
+		if (!secondOk || !target.IsCurrent()) return result;
 		_rpcEndpoints.clear();
 		_namedPipes.clear();
 		for (const auto& r : remoteRpc) {
@@ -113,6 +132,7 @@ void IPCView::Refresh() {
 			nullptr,
 			&inquiry);
 
+		if(status!=RPC_S_OK) return result;
 		if (status == RPC_S_OK) {
 			for (;;) {
 				RPC_IF_ID ifId{};
@@ -147,6 +167,7 @@ void IPCView::Refresh() {
 					::RpcBindingFree(&binding);
 			}
 			::RpcMgmtEpEltInqDone(&inquiry);
+			if(status!=RPC_X_NO_MORE_ENTRIES) return result;
 		}
 
 		WIN32_FIND_DATAW data{};
@@ -159,8 +180,9 @@ void IPCView::Refresh() {
 					_namedPipes.push_back(std::move(item));
 				}
 			} while (::FindNextFileW(find, &data));
-			::FindClose(find);
-		}
+			auto error=::GetLastError(); ::FindClose(find);
+			if(error!=ERROR_NO_MORE_FILES) return result;
+		} else if(::GetLastError()!=ERROR_FILE_NOT_FOUND) return result;
 	}
 
 	std::sort(_rpcEndpoints.begin(), _rpcEndpoints.end(), [](const auto& left, const auto& right) {
@@ -174,6 +196,8 @@ void IPCView::Refresh() {
 	});
 
 	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu RPC endpoints and %zu named pipes", _rpcEndpoints.size(), _namedPipes.size());
+
+	result.Succeeded=true; return result;
 }
 
 void IPCView::BuildRpcTable() {
@@ -241,4 +265,4 @@ void IPCView::BuildNamedPipesTable() {
 	}
 }
 
-void IPCView::ResetForTargetChange() { _rpcEndpoints.clear(); _namedPipes.clear(); }
+void IPCView::ResetForTargetChange() { _refreshRequested=_refreshFailed=false; _started=false; _rpcEndpoints.clear(); _namedPipes.clear(); }

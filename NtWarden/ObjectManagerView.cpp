@@ -3,6 +3,7 @@
 
 #include "RemoteClient.h"
 #include "TargetToken.h"
+#include "RenderPolicy.h"
 #include "LoggerView.h"
 #include "Utils.h"
 #include "imgui_internal.h"
@@ -425,20 +426,24 @@ ObjectManagerView::ObjectManagerView() : ViewBase(8000) {
 }
 
 void ObjectManagerView::Refresh() {
-	auto target = TargetToken::Capture();
-	bool succeeded = true;
-	auto root = BuildDirectoryTree(L"\\", L"\\", target, succeeded);
-	if (!succeeded || !target.IsCurrent()) return;
-	_selectedDirectory = nullptr;
-	_root = std::move(root);
-	RebuildFlatCache();
-	SelectDirectoryByPath(_selectedDirectoryPath.empty() ? std::wstring(L"\\") : _selectedDirectoryPath);
-	if (_selectedDirectory == nullptr && _root)
-		SelectDirectory(_root.get());
-	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu object manager entries", _flatObjects.size());
+ PollAsyncResults(); if(_refreshFuture.valid()) return;
+ auto target=TargetToken::Capture();
+ _refreshFuture=std::async(std::launch::async,[target] {
+  TargetResult<std::unique_ptr<DirectoryNode>> result{target}; if(!target.IsCurrent()) return result;
+  result.Succeeded=true; result.Value=BuildDirectoryTree(L"\\",L"\\",target,result.Succeeded); WakeUi(); return result;
+ }); MarkUpdated();
+}
+void ObjectManagerView::PollAsyncResults() {
+ if(!_refreshFuture.valid() || _refreshFuture.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready) return;
+ try { auto result=_refreshFuture.get(); if(result.CanPublish()) {
+  _selectedDirectory=nullptr; _root=std::move(result.Value); RebuildFlatCache();
+  SelectDirectoryByPath(_selectedDirectoryPath.empty() ? std::wstring(L"\\") : _selectedDirectoryPath);
+  if(!_selectedDirectory && _root) SelectDirectory(_root.get()); MarkUpdated();
+ }} catch(const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog,"Object namespace refresh failed: %s",error.what()); }
 }
 
 void ObjectManagerView::BuildWindow() {
+	PollAsyncResults();
 	if (IsUpdateDue()) {
 		Refresh();
 		MarkUpdated();

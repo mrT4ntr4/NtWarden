@@ -3,6 +3,7 @@
 #include "RootCertificatesView.h"
 #include "RemoteClient.h"
 #include "TargetToken.h"
+#include "RenderPolicy.h"
 #include "LoggerView.h"
 #include <wincrypt.h>
 
@@ -53,7 +54,7 @@ namespace {
 		return std::wstring(text);
 	}
 
-	void AddCertificatesFromStore(HCERTSTORE store, PCWSTR storeName, std::vector<RootCertificatesView::CertificateInfo>& output) {
+	bool AddCertificatesFromStore(HCERTSTORE store, PCWSTR storeName, std::vector<RootCertificatesView::CertificateInfo>& output) {
 		PCCERT_CONTEXT cert = nullptr;
 		while ((cert = ::CertEnumCertificatesInStore(store, cert)) != nullptr) {
 			RootCertificatesView::CertificateInfo info;
@@ -64,6 +65,7 @@ namespace {
 			info.Expires = FormatFileTime(cert->pCertInfo->NotAfter);
 			output.push_back(std::move(info));
 		}
+		return ::GetLastError()==CRYPT_E_NOT_FOUND;
 	}
 }
 
@@ -73,21 +75,38 @@ void RootCertificatesView::RefreshNow() {
 }
 
 RootCertificatesView::RootCertificatesView() : ViewBase(0) {
-	Refresh();
 }
 
 void RootCertificatesView::BuildWindow() {
+	if(_refreshFuture.valid()) ImGui::TextDisabled("Refreshing...");
+	else if(_refreshFailed) ImGui::TextDisabled("Refresh failed; cached data retained. Use Refresh to retry.");
+	else ImGui::TextUnformatted(" ");
+	PollAsyncResults();
+	if (!_started) { _started=true; Refresh(); }
 	BuildToolBar();
 	BuildTable();
 }
 
-void RootCertificatesView::Refresh() {
-	auto target = TargetToken::Capture();
+void RootCertificatesView::Refresh() { _refreshRequested=true; PollAsyncResults(); }
+void RootCertificatesView::PollAsyncResults() {
+ if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_refreshFuture.get(); if(result.CanPublish()) { _certificates=std::move(result.Value._certificates); _refreshFailed=false; MarkUpdated(); } else if(result.Target.IsCurrent()) _refreshFailed=true; }
+  catch(const std::exception& error) { _refreshFailed=true; LoggerView::AddLog(LoggerView::UserModeLog,"RootCertificatesView refresh failed: %s",error.what()); }
+ }
+ if(_refreshFuture.valid() || !_refreshRequested) return;
+ _refreshRequested=false; auto target=TargetToken::Capture();
+ _refreshFuture=std::async(std::launch::async,[target] { auto result=Collect(target); WakeUi(); return result; }); MarkUpdated();
+}
+
+TargetResult<RootCertificatesView::Snapshot> RootCertificatesView::Collect(TargetToken target) {
+	TargetResult<Snapshot> result{target};
+	if (!target.IsCurrent()) return result;
+	auto& _certificates=result.Value._certificates;
 
 	if (target.Remote) {
 		auto remote = RemoteClient::GetCertificates();
 		const bool ok = RemoteClient::LastRequestSucceeded();
-		if (!ok || !target.IsCurrent()) return;
+		if (!ok || !target.IsCurrent()) return result;
 		_certificates.clear();
 		for (const auto& c : remote) {
 			CertificateInfo info;
@@ -110,7 +129,7 @@ void RootCertificatesView::Refresh() {
 			_certificates.push_back(std::move(info));
 		}
 		LoggerView::AddLog(LoggerView::UserModeLog, "Loaded %d root certificates (remote)", static_cast<int>(_certificates.size()));
-		return;
+		result.Succeeded=true; return result;
 	}
 
 	_certificates.clear();
@@ -129,13 +148,16 @@ void RootCertificatesView::Refresh() {
 	for (const auto& target : stores) {
 		auto store = ::CertOpenStore(CERT_STORE_PROV_SYSTEM, 0, 0, target.Location, target.Name);
 		if (!store)
-			continue;
+			return result;
 
-		AddCertificatesFromStore(store, target.Label, _certificates);
+		const bool ok=AddCertificatesFromStore(store,target.Label,_certificates);
 		::CertCloseStore(store, 0);
+		if(!ok) return result;
 	}
 
 	LoggerView::AddLog(LoggerView::UserModeLog, "Loaded %d root certificates", static_cast<int>(_certificates.size()));
+
+	result.Succeeded=true; return result;
 }
 
 void RootCertificatesView::BuildToolBar() {
@@ -180,4 +202,4 @@ void RootCertificatesView::BuildTable() {
 	}
 }
 
-void RootCertificatesView::ResetForTargetChange() { _certificates.clear(); }
+void RootCertificatesView::ResetForTargetChange() { _refreshRequested=_refreshFailed=false; _started=false; _certificates.clear(); }

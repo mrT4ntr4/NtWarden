@@ -3,6 +3,7 @@
 #include "HypervisorHookView.h"
 #include "RemoteClient.h"
 #include "TargetToken.h"
+#include "RenderPolicy.h"
 #include "LoggerView.h"
 #include <intrin.h>
 
@@ -14,13 +15,24 @@ void HypervisorHookView::RefreshNow() { ScanHypervisorHooks(); MarkUpdated(); }
 
 void HypervisorHookView::BuildWindow() { BuildHypervisorHookTable(); }
 
-void HypervisorHookView::ScanHypervisorHooks() {
-	auto target = TargetToken::Capture();
+void HypervisorHookView::ScanHypervisorHooks() { _started=true; _refreshRequested=true; PollAsyncResults(); }
+void HypervisorHookView::PollAsyncResults() {
+ if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_refreshFuture.get(); if(result.CanPublish()) { _hypervisorHooks=std::move(result.Value); _refreshFailed=false; MarkUpdated(); } else if(result.Target.IsCurrent()) _refreshFailed=true; }
+  catch(const std::exception& error) { _refreshFailed=true; LoggerView::AddLog(LoggerView::UserModeLog,"HypervisorHookView refresh failed: %s",error.what()); }
+ }
+ if(_refreshFuture.valid() || !_refreshRequested) return;
+ _refreshRequested=false; auto target=TargetToken::Capture();
+ _refreshFuture=std::async(std::launch::async,[target] { auto result=Collect(target); WakeUi(); return result; });
+}
+TargetResult<std::vector<HypervisorHookView::HypervisorHookEntry>> HypervisorHookView::Collect(TargetToken target) {
+ TargetResult<std::vector<HypervisorHookEntry>> result{target}; if(!target.IsCurrent()) return result; auto& _hypervisorHooks=result.Value;
+
 
 	if (target.Remote) {
 		auto remoteEntries = RemoteClient::GetHypervisorHooks();
 		const bool ok = RemoteClient::LastRequestSucceeded();
-		if (!ok || !target.IsCurrent()) return;
+		if (!ok || !target.IsCurrent()) return result;
 		_hypervisorHooks.clear();
 		for (auto& re : remoteEntries) {
 			HypervisorHookEntry entry;
@@ -30,7 +42,8 @@ void HypervisorHookView::ScanHypervisorHooks() {
 			entry.TimingAnomaly = re.TimingAnomaly != 0;
 			_hypervisorHooks.push_back(std::move(entry));
 		}
-		return;
+		result.Succeeded=true;
+		return result;
 	}
 
 	_hypervisorHooks.clear();
@@ -112,10 +125,14 @@ void HypervisorHookView::ScanHypervisorHooks() {
 		entry.TimingAnomaly = (entry.AvgCycles > 1000);
 		_hypervisorHooks.push_back(std::move(entry));
 	}
+
+	result.Succeeded=true; return result;
 }
 
 void HypervisorHookView::BuildHypervisorHookTable() {
-	if (_hypervisorHooks.empty()) ScanHypervisorHooks();
+	PollAsyncResults();
+	ImGui::TextDisabled("%s",_refreshFuture.valid()?"Refreshing...":_refreshFailed?"Refresh failed; cached data retained. Use Refresh to retry.":" ");
+	if (!_started) ScanHypervisorHooks();
 	if (_hypervisorHooks.empty()) return;
 
 	int anomalyCount = 0;
@@ -153,4 +170,4 @@ void HypervisorHookView::BuildHypervisorHookTable() {
 	}
 }
 
-void HypervisorHookView::ResetForTargetChange() { _hypervisorHooks.clear(); }
+void HypervisorHookView::ResetForTargetChange() { _started=_refreshRequested=_refreshFailed=false; _hypervisorHooks.clear(); }

@@ -1,5 +1,7 @@
 #pragma once
 #include "ViewBase.h"
+#include "TargetToken.h"
+#include <future>
 
 struct ImGuiTableSortSpecsColumn;
 class TabManager;
@@ -9,6 +11,7 @@ public:
 	ETWView();
 	void BuildWindow();
 	void ResetForTargetChange();
+	void PollAsyncResults();
 	void BuildToolBar();
 	void RefreshNow();
 
@@ -27,6 +30,12 @@ private:
 	};
 
 	void Refresh();
+	struct Snapshot { std::vector<SessionInfo> _sessions; std::vector<ProviderInfo> _providers; };
+	static TargetResult<Snapshot> Collect(TargetToken target);
+	bool _started{false};
+	std::future<TargetResult<Snapshot>> _refreshFuture;
+	bool _refreshFailed=false;
+	bool _refreshRequested=false;
 	void BuildSessionsTable();
 	void BuildProvidersTable();
 

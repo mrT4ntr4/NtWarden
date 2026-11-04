@@ -14,6 +14,8 @@
 #include "resource.h"
 #include "LoggerView.h"
 #include "RemoteClient.h"
+#include "ViewResult.h"
+#include "RenderPolicy.h"
 
 
 using namespace ImGui;
@@ -31,10 +33,11 @@ namespace {
 }
 
 void ServicesView::RefreshNow() {
+	MarkUpdated();
 	PollAsyncResults();
 	if (RemoteClient::IsRemoteMode()) {
 		// Launch async fetch if not already pending
-		if (!_remoteFetchPending) {
+		if (!_remoteFetchPending && !_localFuture.valid()) {
 			auto target = TargetToken::Capture();
 			_remoteFuture = std::async(std::launch::async, [target]() {
 				TargetResult<std::vector<ServiceInfoNet>> result{ target };
@@ -48,16 +51,18 @@ void ServicesView::RefreshNow() {
 
 		return;
 	}
-	_services = _sm.EnumServices();
-	_binaryPaths.clear();
-	for (auto& s : _services) {
-		auto config = WinSys::ServiceManager::GetServiceConfiguration(s->GetName());
-		if (config)
-			_binaryPaths[s->GetName()] = config->BinaryPathName;
-	}
-	if (_sortColumn >= 0)
-		DoSort(_sortColumn, _sortAscending);
-	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu services", _services.size());
+	if (_remoteFetchPending || _localFuture.valid()) return;
+	auto target=TargetToken::Capture();
+	_localFuture=std::async(std::launch::async,[target] {
+		TargetResult<LocalSnapshot> result{target};
+		if (!target.IsCurrent()) return result;
+		result.Value.Services=WinSys::ServiceManager::EnumServices(WinSys::ServiceEnumType::All,&result.Succeeded);
+		if (result.Succeeded) for (auto& service:result.Value.Services) {
+			auto config=WinSys::ServiceManager::GetServiceConfiguration(service->GetName());
+			if (config) result.Value.Paths.emplace(service->GetName(),config->BinaryPathName);
+		}
+		WakeUi(); return result;
+	});
 	MarkUpdated();
 }
 
@@ -329,10 +334,25 @@ void ServicesView::BuildWindow() {
 
 
 void ServicesView::PollAsyncResults() {
+	if (_localFuture.valid() && _localFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+		try {
+			auto result=_localFuture.get();
+			if (result.CanPublish()) {
+				_services=std::move(result.Value.Services); _binaryPaths=std::move(result.Value.Paths);
+				if (_selectedService) {
+					auto name=_selectedService->GetName(); _selectedService.reset();
+					for (auto& service:_services) if (service->GetName()==name) _selectedService=service;
+				}
+				if (_sortColumn>=0) DoSort(_sortColumn,_sortAscending);
+				MarkUpdated();
+			}
+		} catch (const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog,"Service refresh failed: %s",error.what()); }
+	}
+
 		// Check if async result is ready (non-blocking)
 		if (_remoteFetchPending && _remoteFuture.valid() &&
 			_remoteFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-			auto result = _remoteFuture.get();
+			auto result = ConsumeViewResult(_remoteFuture,"ServicesView");
 			_remoteFetchPending = false;
 			if (!result.CanPublish()) return;
 			auto& netSvcs = result.Value;

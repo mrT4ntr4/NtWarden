@@ -1,5 +1,7 @@
 #include "pch.h"
 #include <stdexcept>
+#include <future>
+#include <deque>
 #define private public
 #include "MiniFilterView.h"
 #undef private
@@ -38,6 +40,7 @@ void MiniFilterChecks() {
   clickedFilter = name; instanceSuccess = success;
   ImGui::NewFrame(); ImGui::SetNextWindowSize({1000, 700}); ImGui::Begin("fixture");
   view.BuildWindow(); ImGui::End(); ImGui::Render();
+  if(view._refreshFuture.valid()) { view._refreshFuture.wait(); view.PollAsyncResults(); }
  };
  try {
   click("A", true);

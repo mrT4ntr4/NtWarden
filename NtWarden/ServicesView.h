@@ -56,6 +56,11 @@ private:
 	// Binary path cache (remote mode)
 	std::unordered_map<std::wstring, std::wstring> _remoteBinaryPaths;
 
+	struct LocalSnapshot {
+		std::vector<std::shared_ptr<WinSys::ServiceInfo>> Services;
+		std::unordered_map<std::wstring,std::wstring> Paths;
+	};
+	std::future<TargetResult<LocalSnapshot>> _localFuture;
 	// Async remote fetch
 	std::future<TargetResult<std::vector<ServiceInfoNet>>> _remoteFuture;
 	bool _remoteFetchPending = false;

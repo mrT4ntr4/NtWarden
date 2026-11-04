@@ -5,6 +5,9 @@
 
 struct Settings {
 	Settings();
+	bool VmMode{false};
+	bool ShowPet{false};
+	bool ExtraViewports{true};
 
 	enum ProcessColorIndex {
 		NewObjects,
