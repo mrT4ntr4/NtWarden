@@ -4,6 +4,7 @@
 #include "RegistryData.h"
 #include "../../NtWarden/LolDriversDb.cpp"
 void LoggerView::AddLog(int, const char*, ...) {}
+void DescriptorChecks();
 void ConnectionChecks();
 void DiagnosticChecks();
 void ServiceViewChecks();
@@ -53,6 +54,7 @@ int main(int argc, char** argv) {
   auto result = LolDriversDb::LookupByHash("ABC");
   LolDriversDb::s_hashMap["abc"].Description = "replaced";
   if (!result || result->Description != "original") throw std::runtime_error("lookup result must own its snapshot across database refresh");
+  DescriptorChecks();
   ErrorChecks();
   MemoryChecks();
   LifecycleChecks();

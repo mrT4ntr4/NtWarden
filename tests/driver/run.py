@@ -46,4 +46,7 @@ command = (
     f'/Fe:"{OUT}/handlers.exe" /Fo:"{OUT}/handlers.obj" "{OUT}/handlers.cpp" '
     f'&& "{OUT}/handlers.exe"'
 )
-sys.exit(subprocess.run(command, shell=True, cwd=ROOT).returncode)
+result = subprocess.run(command, shell=True, cwd=ROOT).returncode
+if result == 0 and "--baseline" not in sys.argv:
+    result = subprocess.run([sys.executable, str(ROOT / "tests/driver/idt_test.py")], cwd=ROOT).returncode
+sys.exit(result)

@@ -9,7 +9,7 @@ typedef struct _KIDTR {
 } KIDTR, *PKIDTR;
 
 /* x64 IDT gate descriptor (16 bytes) */
-typedef struct _KIDTENTRY64 {
+typedef struct _NTWARDEN_RAW_IDT_GATE64 {
 	USHORT OffsetLow;
 	USHORT Selector;
 	UCHAR IstIndex : 3;
@@ -21,8 +21,15 @@ typedef struct _KIDTENTRY64 {
 	USHORT OffsetMiddle;
 	ULONG OffsetHigh;
 	ULONG Reserved1;
-} KIDTENTRY64, *PKIDTENTRY64;
+} NTWARDEN_RAW_IDT_GATE64, *PNTWARDEN_RAW_IDT_GATE64;
 #pragma pack(pop)
+
+C_ASSERT(sizeof(NTWARDEN_RAW_IDT_GATE64) == 16);
+C_ASSERT(FIELD_OFFSET(NTWARDEN_RAW_IDT_GATE64, OffsetLow) == 0);
+C_ASSERT(FIELD_OFFSET(NTWARDEN_RAW_IDT_GATE64, Selector) == 2);
+C_ASSERT(FIELD_OFFSET(NTWARDEN_RAW_IDT_GATE64, OffsetMiddle) == 6);
+C_ASSERT(FIELD_OFFSET(NTWARDEN_RAW_IDT_GATE64, OffsetHigh) == 8);
+C_ASSERT(FIELD_OFFSET(NTWARDEN_RAW_IDT_GATE64, Reserved1) == 12);
 
 NTSTATUS WinSysHandleQueryIdt(PIRP Irp, PIO_STACK_LOCATION stack) {
 	IDT_INFO* info;
@@ -38,17 +45,17 @@ NTSTATUS WinSysHandleQueryIdt(PIRP Irp, PIO_STACK_LOCATION stack) {
 	RtlZeroMemory(&idtr, sizeof(idtr));
 	__sidt(&idtr);
 
-	if (idtr.Base == 0 || idtr.Limit < sizeof(KIDTENTRY64) - 1)
+	if (idtr.Base == 0 || idtr.Limit < sizeof(NTWARDEN_RAW_IDT_GATE64) - 1)
 		return CompleteRequest(Irp, STATUS_UNSUCCESSFUL, 0);
 
 	info->Limit = idtr.Limit;
 	info->Base = idtr.Base;
-	count = (ULONG)((idtr.Limit + 1) / sizeof(KIDTENTRY64));
+	count = (ULONG)((idtr.Limit + 1) / sizeof(NTWARDEN_RAW_IDT_GATE64));
 	if (count > 256) count = 256;
 	info->EntryCount = count;
 
 	__try {
-		PKIDTENTRY64 entries = (PKIDTENTRY64)idtr.Base;
+		PNTWARDEN_RAW_IDT_GATE64 entries = (PNTWARDEN_RAW_IDT_GATE64)idtr.Base;
 		ULONG i;
 		for (i = 0; i < count; i++) {
 			info->Entries[i].IsrAddress =

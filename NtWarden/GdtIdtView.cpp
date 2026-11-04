@@ -4,44 +4,11 @@
 #include "DriverHelper.h"
 #include "RemoteClient.h"
 #include "LoggerView.h"
+#include "DescriptorDecode.h"
 
 namespace {
 
-	struct GdtDecoded {
-		unsigned long long Base;
-		unsigned long Limit;
-		unsigned char Type;
-		unsigned char DPL;
-		bool Present;
-		bool Granularity;
-		bool System;		// S bit (bit 44): 1 = code/data, 0 = system
-	};
-
-	GdtDecoded DecodeGdtEntry(unsigned long long raw) {
-		GdtDecoded d{};
-
-		// Base = bits [63:56] | [39:32] | [31:16]
-		unsigned long long base_hi = (raw >> 56) & 0xFF;
-		unsigned long long base_mid = (raw >> 32) & 0xFF;
-		unsigned long long base_lo = (raw >> 16) & 0xFFFF;
-		d.Base = (base_hi << 24) | (base_mid << 16) | base_lo;
-
-		// Limit = bits [51:48] | [15:0]
-		unsigned long limit_hi = static_cast<unsigned long>((raw >> 48) & 0x0F);
-		unsigned long limit_lo = static_cast<unsigned long>(raw & 0xFFFF);
-		d.Limit = (limit_hi << 16) | limit_lo;
-
-		d.Type = static_cast<unsigned char>((raw >> 40) & 0x0F);
-		d.System = ((raw >> 44) & 1) != 0;
-		d.DPL = static_cast<unsigned char>((raw >> 45) & 0x03);
-		d.Present = ((raw >> 47) & 1) != 0;
-		d.Granularity = ((raw >> 55) & 1) != 0;
-
-		if (d.Granularity)
-			d.Limit = (d.Limit << 12) | 0xFFF;
-
-		return d;
-	}
+	using namespace NtWardenDescriptors;
 
 	const char* GetGdtTypeString(const GdtDecoded& d) {
 		if (!d.Present)
@@ -129,7 +96,7 @@ void GdtIdtView::PollAsyncResults() {
 		_gdtLoaded = _gdtInfo.EntryCount > 0;
 		_gdtLoading = false;
 		if (_gdtLoaded)
-	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %u GDT entries", _gdtInfo.EntryCount);
+	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %u GDT 8-byte slots", _gdtInfo.EntryCount);
 		}
 	}
 	if (_idtLoading && _idtFuture.valid() &&
@@ -176,7 +143,7 @@ void GdtIdtView::BuildGdtTab() {
 		return;
 	}
 
-	ImGui::Text("GDT Base: 0x%016llX | Limit: 0x%04X | Entries: %u",
+	ImGui::Text("GDT Base: 0x%016llX | Limit: 0x%04X | 8-byte slots: %u",
 		_gdtInfo.Base, _gdtInfo.Limit, _gdtInfo.EntryCount);
 	ImGui::Separator();
 
@@ -185,7 +152,7 @@ void GdtIdtView::BuildGdtTab() {
 		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable)) {
 
 		ImGui::TableSetupScrollFreeze(0, 1);
-		ImGui::TableSetupColumn("Index");
+		ImGui::TableSetupColumn("Slots (selector)");
 		ImGui::TableSetupColumn("Raw Value");
 		ImGui::TableSetupColumn("Base");
 		ImGui::TableSetupColumn("Limit");
@@ -195,31 +162,36 @@ void GdtIdtView::BuildGdtTab() {
 		ImGui::TableSetupColumn("Granularity");
 		ImGui::TableHeadersRow();
 
-		int count = static_cast<int>(_gdtInfo.EntryCount);
+		const auto rows = DecodeGdtRows(_gdtInfo.Entries, _gdtInfo.EntryCount, _gdtInfo.Limit, static_cast<unsigned>(std::size(_gdtInfo.Entries)));
+		int count = static_cast<int>(rows.size());
 		ImGuiListClipper clipper;
 		clipper.Begin(count);
 		while (clipper.Step()) {
 			for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; i++) {
-				auto raw = _gdtInfo.Entries[i];
-				auto d = DecodeGdtEntry(raw);
+				const auto& row = rows[i];
+				const auto& d = row.Descriptor;
 
 				ImGui::TableNextRow();
 				ImGui::TableSetColumnIndex(0);
-				ImGui::Text("%d", i);
+				if (row.Slots == 2) ImGui::Text("%u-%u (0x%04X)", row.Slot, row.Slot + 1, row.Slot * 8);
+				else ImGui::Text("%u (0x%04X)", row.Slot, row.Slot * 8);
 				ImGui::TableSetColumnIndex(1);
-				ImGui::Text("0x%016llX", raw);
+				ImGui::Text("0x%016llX", row.Raw);
+				if (row.Slots == 2 && ImGui::IsItemHovered()) ImGui::SetTooltip("Upper slot: 0x%016llX", row.Upper);
 				ImGui::TableSetColumnIndex(2);
-				ImGui::Text("0x%016llX", d.Base);
+				if (row.HasBase) ImGui::Text("0x%016llX", d.Base);
+				else ImGui::TextUnformatted("Unavailable");
 				ImGui::TableSetColumnIndex(3);
-				ImGui::Text("0x%08X", d.Limit);
+				if (row.HasBase) ImGui::Text("0x%08X", d.Limit);
+				else ImGui::TextUnformatted("Unavailable");
 				ImGui::TableSetColumnIndex(4);
-				ImGui::TextUnformatted(GetGdtTypeString(d));
+				ImGui::TextUnformatted(row.Status ? row.Status : GetGdtTypeString(d));
 				ImGui::TableSetColumnIndex(5);
 				ImGui::Text("%u", d.DPL);
 				ImGui::TableSetColumnIndex(6);
 				ImGui::TextUnformatted(d.Present ? "Yes" : "No");
 				ImGui::TableSetColumnIndex(7);
-				ImGui::TextUnformatted(d.Granularity ? "Page" : "Byte");
+				ImGui::TextUnformatted(row.HasBase ? (d.Granularity ? "Page" : "Byte") : "Unavailable");
 			}
 		}
 
