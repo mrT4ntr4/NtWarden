@@ -1,8 +1,10 @@
 param([string]$ClientBaselineRef, [string]$ServerBaselineRef, [switch]$SkipBuild)
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\..\..\scripts\build-common.ps1"
+Initialize-BuildEnvironment
 $repo = (Resolve-Path "$PSScriptRoot\..\..").Path
-$msbuild = 'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe'
-$common = @('/p:Configuration=Release','/p:Platform=x64','/p:VcpkgEnableManifest=false','/v:minimal','/nologo')
+$msbuild = $MSBuild
+$common = $BuildProperties
 $definitions = ''
 if ($ClientBaselineRef) {
     New-Item -ItemType Directory -Force "$PSScriptRoot\out\client-baseline" | Out-Null

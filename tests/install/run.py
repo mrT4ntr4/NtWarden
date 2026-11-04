@@ -4,11 +4,14 @@ No service operation, real driver handle, or system driver path is used.
 from pathlib import Path
 import subprocess
 import sys
+import os
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "tests/install/bin"
 BASELINE = "ad0de1235811784f4646f2beb788f92877f7eeb6"
-VCVARS = r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+sys.path.insert(0, str(ROOT / "tests"))
+from build_tools import vcvars
+VCVARS = vcvars()
 OUT.mkdir(parents=True, exist_ok=True)
 failed = False
 for app in ["NtWarden", "WinSysServer"]:
@@ -25,7 +28,7 @@ for app in ["NtWarden", "WinSysServer"]:
     source += "\n" + (ROOT / "tests/install/helper_tests.cpp").read_text()
     (OUT / f"{app}.cpp").write_text(source)
     command = (
-        f'call "{VCVARS}" >nul && cl /nologo /std:c++17 /EHsc /W3 /DUNICODE /D_UNICODE {defines} '
+        f'call "{VCVARS}" 10.0.26100.0 -vcvars_ver={os.environ.get("NTWARDEN_VCTOOLS_VERSION", "14.44")} >nul && cl /nologo /std:c++17 /EHsc /W3 /DUNICODE /D_UNICODE {defines} '
         f'/I"{ROOT}" /I"{ROOT}/packages/Microsoft.Windows.ImplementationLibrary.1.0.240803.1/include" '
         f'/Fe:"{OUT}/{app}.exe" /Fo:"{OUT}/{app}.obj" "{OUT}/{app}.cpp" advapi32.lib '
         f'&& "{OUT}/{app}.exe"'

@@ -1,0 +1,64 @@
+name: PR verification
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release-x64:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      NTWARDEN_VCPKG_X64: ${{ github.workspace }}\vcpkg_installed\x64-windows-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: NuGet/setup-nuget@v2
+      - name: Restore pinned existing dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($tool in @('git','nuget','python','pwsh')) { Get-Command $tool -ErrorAction Stop }
+          python -c "import sys; print(sys.version); assert sys.version_info.major == 3"
+          if ($LASTEXITCODE) { throw 'Python3 unavailable' }
+          nuget restore NtWarden.sln -NonInteractive
+          if ($LASTEXITCODE) { throw 'NuGet restore failed' }
+          $vcpkgRoot = Join-Path $env:RUNNER_TEMP 'ntwarden-vcpkg'
+          git init $vcpkgRoot
+          if ($LASTEXITCODE) { throw 'vcpkg init failed' }
+          git -C $vcpkgRoot remote add origin https://github.com/microsoft/vcpkg
+          if ($LASTEXITCODE) { throw 'vcpkg remote setup failed' }
+          git -C $vcpkgRoot fetch --depth 1 origin f7a181aa3697287f1397033aaf1568281cd38148
+          if ($LASTEXITCODE) { throw 'vcpkg pinned fetch failed' }
+          git -C $vcpkgRoot checkout --detach f7a181aa3697287f1397033aaf1568281cd38148
+          if ($LASTEXITCODE) { throw 'vcpkg pinned checkout failed' }
+          & "$vcpkgRoot\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE) { throw 'vcpkg bootstrap failed' }
+          & "$vcpkgRoot\vcpkg.exe" version
+          if ($LASTEXITCODE) { throw 'vcpkg version failed' }
+          & "$vcpkgRoot\vcpkg.exe" install --triplet x64-windows-static "--x-manifest-root=$env:GITHUB_WORKSPACE" "--x-install-root=$env:GITHUB_WORKSPACE\vcpkg_installed"
+          if ($LASTEXITCODE) { throw 'vcpkg restore failed' }
+      - name: Installed VS2022 SDK WDK ATL DIA preflight
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts\verification | Out-Null
+          & scripts\toolchain.ps1 -RequireDriver | Tee-Object artifacts\verification\hosted-toolchain.json
+          if ($LASTEXITCODE) { throw 'Toolchain preflight failed' }
+      - name: Rebuild unsigned Release x64 with symbols
+        shell: pwsh
+        run: |
+          & scripts\build-release.ps1 -LogDirectory artifacts\verification\build
+          if ($LASTEXITCODE) { throw 'Release rebuild failed' }
+      - name: Build and run every isolated regression suite sequentially
+        shell: pwsh
+        run: |
+          & tests\run.ps1 -LogDirectory artifacts\verification\tests
+          if ($LASTEXITCODE) { throw 'Regressions failed' }
+      - name: Package exact verification artifacts
+        shell: pwsh
+        run: scripts\package-verification.ps1 -Destination artifacts\verification
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: NtWarden-pr-Release-x64-${{ github.sha }}
+          path: artifacts/verification
+          if-no-files-found: error

@@ -5,11 +5,14 @@ Use --baseline to reproduce regressions at the task's starting revision.
 from pathlib import Path
 import subprocess
 import sys
+import os
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "tests/driver/bin"
 BASELINE = "ad0de1235811784f4646f2beb788f92877f7eeb6"
-VCVARS = r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+sys.path.insert(0, str(ROOT / "tests"))
+from build_tools import vcvars
+VCVARS = vcvars()
 
 
 def source_text(path):
@@ -39,7 +42,7 @@ NTSTATUS WinSysModuleFileOperation(PIRP, PIO_STACK_LOCATION) { return 0; }
 source += "\n" + (ROOT / "tests/driver/handler_tests.cpp").read_text()
 (OUT / "handlers.cpp").write_text(source)
 command = (
-    f'call "{VCVARS}" >nul && cl /nologo /std:c++17 /EHsc /W3 /I"{ROOT}" '
+    f'call "{VCVARS}" 10.0.26100.0 -vcvars_ver={os.environ.get("NTWARDEN_VCTOOLS_VERSION", "14.44")} >nul && cl /nologo /std:c++17 /EHsc /W3 /I"{ROOT}" '
     f'/Fe:"{OUT}/handlers.exe" /Fo:"{OUT}/handlers.obj" "{OUT}/handlers.cpp" '
     f'&& "{OUT}/handlers.exe"'
 )

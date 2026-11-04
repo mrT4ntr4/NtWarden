@@ -12,6 +12,19 @@ std::vector<RegistryKeyNet> RemoteClient::EnumRegistrySubKeys(const std::wstring
 std::vector<RegistryValueNet> RemoteClient::EnumRegistryValues(const std::wstring&) { return {}; }
 void RegistryChecks() {
  RegistryView view;
+ // Exercise the actual queued-path storage without pumping/native enumeration.
+ for(int i=0;i<40;++i) {
+  RegistryView::RegistryNode node; node.FullPath=L"fixture\\"+std::to_wstring(i);
+  view.QueueRequest(node,false);
+ }
+ if(view._requests.size()!=32 || view._requests.front().Path!=L"fixture\\8" || view._requests.back().Path!=L"fixture\\39")
+  throw std::runtime_error("registry queue must cap32 and evict oldest queued path");
+ RegistryView::RegistryNode duplicate; duplicate.FullPath=L"fixture\\39";
+ view.QueueRequest(duplicate,false);
+ if(view._requests.size()!=32 || view._requests.front().Path!=L"fixture\\8") throw std::runtime_error("registry duplicate must not consume capacity or evict");
+ view._activePath=L"active"; duplicate.FullPath=L"active"; view.QueueRequest(duplicate,false);
+ if(view._requests.size()!=32 || view._requests.back().Path==L"active") throw std::runtime_error("registry active path must deduplicate");
+ view._requests.clear(); view._activePath.clear();
  view.Refresh();
  if (view._roots.empty()) throw std::runtime_error("registry fixture setup must create hive roots before selection");
  // Complete an ancestor refresh while a child is queuing during traversal.

@@ -1,0 +1,7 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <!-- Never replay clean records copied from another checkout. -->
+    <IntDir>$(VerificationIntermediateRoot)$(MSBuildProjectName)\</IntDir>
+    <OutDir>$(VerificationOutputRoot)</OutDir>
+  </PropertyGroup>
+</Project>

@@ -13,6 +13,7 @@ void MemoryChecks();
 void LifecycleChecks();
 void SymbolChecks();
 void RegistryChecks();
+void ModuleCacheChecks();
 void PropertyChecks();
 void ObjectChecks();
 void MiniFilterChecks();
@@ -28,6 +29,7 @@ int main() {
   LifecycleChecks();
   SymbolChecks();
   RegistryChecks();
+  ModuleCacheChecks();
   PropertyChecks();
   ObjectChecks();
   MiniFilterChecks();

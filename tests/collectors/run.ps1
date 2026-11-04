@@ -1,5 +1,7 @@
 param([switch]$SkipBuild, [string]$BaselineRef)
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\..\..\scripts\build-common.ps1"
+Initialize-BuildEnvironment
 $definitions = ''
 if ($BaselineRef) {
     $destination = New-Item -ItemType Directory -Force -Path "$PSScriptRoot\bin\baseline"
@@ -11,7 +13,7 @@ if ($BaselineRef) {
     $definitions = 'COLLECTOR_BASELINE'
 }
 if (-not $SkipBuild) {
-    & 'C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe' "$PSScriptRoot\collectors.vcxproj" /p:Configuration=Release /p:Platform=x64 "/p:CollectorDefinitions=$definitions" /v:minimal /nologo
+    & $MSBuild "$PSScriptRoot\collectors.vcxproj" @BuildProperties "/p:CollectorDefinitions=$definitions"
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
 $failed = $false

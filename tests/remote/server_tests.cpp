@@ -72,11 +72,46 @@ static LSTATUS WINAPI FixtureRegEnum(HKEY, DWORD, LPWSTR name, LPDWORD chars, LP
 #define NtOpenDirectoryObject FixtureOpenDirectory
 #define NtQueryDirectoryObject FixtureQueryDirectory
 #define NtClose FixtureClose
+// Native collectors are replaced at their API boundary; the production handler,
+// transport, serialization and status decisions below remain unchanged.
+#include "../../WinSys/ProcessManager.h"
+#include "../../WinSys/ProcessInfo.h"
+#include "../../WinSys/ActiveConnectionTracker.h"
+#include "../../WinSys/ServiceManager.h"
+static bool collectionSucceeded = true;
+namespace WinSys {
+class FixtureProcessManager {
+ std::vector<std::shared_ptr<ProcessInfo>> rows;
+public:
+ size_t EnumProcesses() { return 0; }
+ bool LastEnumerationSucceeded() const { return collectionSucceeded; }
+ auto& GetProcesses() { return rows; }
+};
+class FixtureConnectionTracker {
+ std::vector<std::shared_ptr<Connection>> rows;
+public:
+ void SetTrackingFlags(ConnectionType) {}
+ int EnumConnections() { return collectionSucceeded ? 0 : -1; }
+ const auto& GetConnections() const { return rows; }
+};
+class FixtureServiceManager {
+public:
+ static std::vector<std::shared_ptr<ServiceInfo>> EnumServices(ServiceEnumType = ServiceEnumType::All) { return {}; }
+ static std::vector<std::shared_ptr<ServiceInfo>> EnumServices(ServiceEnumType, bool* ok) { *ok=collectionSucceeded; return {}; }
+ static std::unique_ptr<ServiceConfiguration> GetServiceConfiguration(const std::wstring&) { return {}; }
+};
+}
+#define ProcessManager FixtureProcessManager
+#define ActiveConnectionTracker FixtureConnectionTracker
+#define ServiceManager FixtureServiceManager
 #ifdef SERVER_BASELINE
 #include "out/ServerHandler-baseline.cpp"
 #else
 #include "../../WinSysServer/ServerHandler.cpp"
 #endif
+#undef ProcessManager
+#undef ActiveConnectionTracker
+#undef ServiceManager
 #undef NtOpenDirectoryObject
 #undef NtQueryDirectoryObject
 #undef NtClose
@@ -113,6 +148,12 @@ unsigned short DriverHelper::GetVersion() {
 MODULE_INFO *DriverHelper::GetCallbacks(const CALLBACK_QUERY &) {
 	static MODULE_INFO v[200]{};
 	return v;
+}
+static bool callbackEmpty;
+std::vector<MODULE_INFO> DriverHelper::GetCallbackSnapshot(const CALLBACK_QUERY&, bool* ok) {
+ *ok=collectionSucceeded;
+ if(!collectionSucceeded || callbackEmpty) return {};
+ std::vector<MODULE_INFO> rows(1); rows[0].addr=0x1234; return rows;
 }
 ULONG_PTR *DriverHelper::GetSSDT() {
 	static ULONG_PTR v[500]{};
@@ -227,6 +268,24 @@ int main() {
 	ServerHandler handler;
 	WinSysMessageHeader response{};
 	std::vector<uint8_t> bytes;
+	for (bool success : {false, true}) {
+		collectionSucceeded=success;
+		for(auto type : {MSG_REQ_PROCESSES,MSG_REQ_SERVICES,MSG_REQ_CONNECTIONS}) {
+			HandlerPeer peer(handler); const bool received=peer.Query(type,nullptr,0,response,bytes);
+			Check(received && response.Status==(success ? WINSYS_STATUS_OK : WINSYS_STATUS_ERROR) && bytes.empty(),
+			      "collector failure differs from valid empty at server boundary");
+		}
+		for(bool empty : {false,true}) {
+			callbackEmpty=empty; CALLBACK_QUERY query{};
+			HandlerPeer peer(handler); const bool received=peer.Query(MSG_REQ_CALLBACKS,&query,sizeof(query),response,bytes);
+			if(!success) Check(received && response.Status==WINSYS_STATUS_ERROR && bytes.empty(),"callback failure returns error");
+			else {
+				MODULE_INFO expected[200]{}; if(!empty) expected[0].addr=0x1234;
+				Check(received && response.Status==WINSYS_STATUS_OK && bytes.size()==sizeof(expected) &&
+				      memcmp(bytes.data(),expected,sizeof(expected))==0,"callback success preserves zero-filled fixed200 wire layout");
+			}
+		}
+	}
 	{
 		HandlerPeer peer(handler);
 		char extra = 1;

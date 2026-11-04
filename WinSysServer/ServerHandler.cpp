@@ -721,7 +721,12 @@ void ServerHandler::HandleProcesses(SOCKET sock) {
 }
 
 void ServerHandler::HandleServices(SOCKET sock) {
-	auto services = WinSys::ServiceManager::EnumServices();
+	bool succeeded = false;
+	auto services = WinSys::ServiceManager::EnumServices(WinSys::ServiceEnumType::All, &succeeded);
+	if (!succeeded) {
+		SendResponse(sock, MSG_RESP_SERVICES, WINSYS_STATUS_ERROR, nullptr, 0);
+		return;
+	}
 
 	std::vector<ServiceInfoNet> netSvcs;
 	netSvcs.reserve(services.size());
@@ -755,7 +760,10 @@ void ServerHandler::HandleServices(SOCKET sock) {
 }
 
 void ServerHandler::HandleConnections(SOCKET sock) {
-	_tracker.EnumConnections();
+	if (_tracker.EnumConnections() < 0) {
+		SendResponse(sock, MSG_RESP_CONNECTIONS, WINSYS_STATUS_ERROR, nullptr, 0);
+		return;
+	}
 	auto& connections = _tracker.GetConnections();
 
 	std::vector<ConnectionNet> netConns;
@@ -800,8 +808,15 @@ void ServerHandler::HandleCallbacks(SOCKET sock, const void* payload, uint32_t s
 	if (size >= sizeof(CALLBACK_QUERY))
 		memcpy(&query, payload, sizeof(CALLBACK_QUERY));
 
-	MODULE_INFO* callbacks = DriverHelper::GetCallbacks(query);
-	SendResponse(sock, MSG_RESP_CALLBACKS, WINSYS_STATUS_OK, callbacks, sizeof(MODULE_INFO) * 200);
+	bool succeeded = false;
+	auto snapshot = DriverHelper::GetCallbackSnapshot(query, &succeeded);
+	if (!succeeded || snapshot.size() > 200) {
+		SendResponse(sock, MSG_RESP_CALLBACKS, WINSYS_STATUS_ERROR, nullptr, 0);
+		return;
+	}
+	MODULE_INFO callbacks[200]{};
+	std::copy(snapshot.begin(), snapshot.end(), callbacks);
+	SendResponse(sock, MSG_RESP_CALLBACKS, WINSYS_STATUS_OK, callbacks, sizeof(callbacks));
 }
 
 void ServerHandler::HandleSSDT(SOCKET sock) {
@@ -2026,7 +2041,7 @@ void ServerHandler::HandleHypervisorHooks(SOCKET sock) {
 		{ 0,          "CPUID (leaf 0)",          1000 },
 		{ 1,          "CPUID (leaf 1)",          1000 },
 		{ 0x40000000, "CPUID (leaf 0x40000000)", 1500 },
-		{ 0x80000001, "CPUID (leaf 0x80000001)", 1000 },
+		{ static_cast<int>(0x80000001u), "CPUID (leaf 0x80000001)", 1000 },
 	};
 
 	for (auto& l : leaves) {
