@@ -195,7 +195,11 @@ static void EnumFilterInstances(const std::wstring& filterName, std::vector<Mini
 	if(succeeded) *succeeded=hr==HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS);
 }
 
-void MiniFilterView::RequestInstances(const std::wstring& name) { _requestInstances=name; PollAsyncResults(); }
+void MiniFilterView::RequestInstances(const std::wstring& name) {
+ // Row selection must not publish a completed refresh while the table owns
+ // references into _filters. The next frame's poll starts this request.
+ _requestInstances=name;
+}
 void MiniFilterView::PollAsyncResults() {
  if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
   try { auto result=_refreshFuture.get(); if(result.CanPublish()) {

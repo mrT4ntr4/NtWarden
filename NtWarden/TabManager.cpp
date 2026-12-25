@@ -108,7 +108,10 @@ void TabManager::PollDriverStatus() {
 void TabManager::PumpKernelLogs() {
  if(_kernelLogFuture.valid() && _kernelLogFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
   try { auto result=_kernelLogFuture.get(); if(result.CanPublish()) {
-   if(result.Value.Next<_nextKernelLogSequence) _nextKernelLogSequence=0;
+   if(result.Value.Next<_nextKernelLogSequence) {
+    // A restarted driver has a new sequence space. Requery from its start.
+    _nextKernelLogSequence=_lastKernelLogSequenceSeen=0;
+   }
    else {
     for(auto& entry:result.Value.Entries) if(entry.Text[0] && (!entry.Sequence || entry.Sequence>_lastKernelLogSequenceSeen)) {
      LoggerView::AddLog(LoggerView::KernelModeLog,"%s",entry.Text); _lastKernelLogSequenceSeen=(std::max)(_lastKernelLogSequenceSeen,entry.Sequence);
@@ -118,7 +121,12 @@ void TabManager::PumpKernelLogs() {
   }} catch(const std::exception& e) { LoggerView::AddLog(LoggerView::UserModeLog,"Kernel log refresh failed: %s",e.what()); }
  }
  auto now=std::chrono::steady_clock::now();
- if(RemoteClient::IsRemoteMode() || !_driver.Loaded || _kernelLogFuture.valid() || (now-_lastKernelLogPoll)<std::chrono::milliseconds(250)) return;
+ if(!_driver.Loaded) {
+  _nextKernelLogSequence=_lastKernelLogSequenceSeen=0;
+  _lastKernelLogPoll={};
+  return;
+ }
+ if(RemoteClient::IsRemoteMode() || _kernelLogFuture.valid() || (now-_lastKernelLogPoll)<std::chrono::milliseconds(250)) return;
  _lastKernelLogPoll=now;
  auto target=TargetToken::Capture(); auto sequence=_nextKernelLogSequence;
  _kernelLogFuture=std::async(std::launch::async,[target,sequence] {
