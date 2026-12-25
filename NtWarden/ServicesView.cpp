@@ -14,6 +14,8 @@
 #include "resource.h"
 #include "LoggerView.h"
 #include "RemoteClient.h"
+#include "ViewResult.h"
+#include "RenderPolicy.h"
 
 
 using namespace ImGui;
@@ -31,57 +33,42 @@ namespace {
 }
 
 void ServicesView::RefreshNow() {
-	if (RemoteClient::IsConnected()) {
+	MarkUpdated();
+	PollAsyncResults();
+	if (RemoteClient::IsRemoteMode()) {
 		// Launch async fetch if not already pending
-		if (!_remoteFetchPending) {
-			_remoteFuture = std::async(std::launch::async, []() {
-				return RemoteClient::GetServices();
+		if (!_remoteFetchPending && !_localFuture.valid()) {
+			auto target = TargetToken::Capture();
+			_remoteFuture = std::async(std::launch::async, [target]() {
+				TargetResult<std::vector<ServiceInfoNet>> result{ target };
+				if (!target.IsCurrent()) return result;
+				result.Value = RemoteClient::GetServices();
+				result.Succeeded = RemoteClient::LastRequestSucceeded();
+				return result;
 			});
 			_remoteFetchPending = true;
 		}
-		// Check if async result is ready (non-blocking)
-		if (_remoteFetchPending && _remoteFuture.valid() &&
-			_remoteFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-			auto netSvcs = _remoteFuture.get();
-			_remoteFetchPending = false;
-			_services.clear();
-			_remoteBinaryPaths.clear();
-			_services.reserve(netSvcs.size());
-			for (auto& ns : netSvcs) {
-				auto si = std::make_shared<WinSys::ServiceInfo>();
-				si->_name = Utf8ToWide(ns.Name);
-				si->_displayName = Utf8ToWide(ns.DisplayName);
-				si->_status.ProcessId = ns.ProcessId;
-				si->_status.Type = (WinSys::ServiceType)ns.Type;
-				si->_status.CurrentState = (WinSys::ServiceState)ns.CurrentState;
-				si->_status.ControlsAccepted = (WinSys::ServiceControlsAccepted)ns.ControlsAccepted;
-				if (ns.BinaryPath[0])
-					_remoteBinaryPaths[si->_name] = Utf8ToWide(ns.BinaryPath);
-				_services.push_back(si);
-			}
-			if (_specs)
-				DoSort(_specs->ColumnIndex, _specs->SortDirection == ImGuiSortDirection_Ascending);
-			LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu services (remote)", _services.size());
-			MarkUpdated();
-		}
+
 		return;
 	}
-	_services = _sm.EnumServices();
-	_binaryPaths.clear();
-	for (auto& s : _services) {
-		auto config = WinSys::ServiceManager::GetServiceConfiguration(s->GetName());
-		if (config)
-			_binaryPaths[s->GetName()] = config->BinaryPathName;
-	}
-	if (_specs)
-		DoSort(_specs->ColumnIndex, _specs->SortDirection == ImGuiSortDirection_Ascending);
-	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu services", _services.size());
+	if (_remoteFetchPending || _localFuture.valid()) return;
+	auto target=TargetToken::Capture();
+	_localFuture=std::async(std::launch::async,[target] {
+		TargetResult<LocalSnapshot> result{target};
+		if (!target.IsCurrent()) return result;
+		result.Value.Services=WinSys::ServiceManager::EnumServices(WinSys::ServiceEnumType::All,&result.Succeeded);
+		if (result.Succeeded) for (auto& service:result.Value.Services) {
+			auto config=WinSys::ServiceManager::GetServiceConfiguration(service->GetName());
+			if (config) result.Value.Paths.emplace(service->GetName(),config->BinaryPathName);
+		}
+		WakeUi(); return result;
+	});
 	MarkUpdated();
 }
 
 const std::wstring& ServicesView::GetBinaryPath(const std::wstring& serviceName) {
 	static const std::wstring empty;
-	if (RemoteClient::IsConnected()) {
+	if (RemoteClient::IsRemoteMode()) {
 		auto it = _remoteBinaryPaths.find(serviceName);
 		return it != _remoteBinaryPaths.end() ? it->second : empty;
 	}
@@ -127,22 +114,30 @@ void ServicesView::DoSort(int col, bool asc) {
 
 
 void ServicesView::BuildTable() {
-	bool remote = RemoteClient::IsConnected();
+	bool remote = RemoteClient::IsRemoteMode();
 
 	if (BeginTable("svcTable", 4, ImGuiTableFlags_BordersV * 0 | ImGuiTableFlags_Sortable |
-		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable | 0 * ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable | 0 * ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_RowBg | ImGuiTableFlags_Hideable | ImGuiTableFlags_NoSavedSettings
 	)) {
 		TableSetupScrollFreeze(1, 1);
-		TableSetupColumn("Name", ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_NoReorder);
-		TableSetupColumn("Display Name");
-		TableSetupColumn("Current State");
-		TableSetupColumn("Executable Path");
+		TableSetupColumn("Name", ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_NoReorder | ImGuiTableColumnFlags_WidthFixed, 175.0f);
+		TableSetupColumn("Display Name", ImGuiTableColumnFlags_WidthFixed, 275.0f);
+		TableSetupColumn("Current State", ImGuiTableColumnFlags_WidthFixed, 110.0f);
+		TableSetupColumn("Executable Path", ImGuiTableColumnFlags_WidthFixed, 470.0f);
 
 		TableHeadersRow();
 
 		if (IsUpdateDue()) {
 			RefreshNow();
+		}
+
+		auto specs = TableGetSortSpecs();
+		if (specs && specs->SpecsCount > 0 && specs->SpecsDirty) {
+			_sortColumn = specs->Specs[0].ColumnIndex;
+			_sortAscending = specs->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
+			DoSort(_sortColumn, _sortAscending);
+			specs->SpecsDirty = false;
 		}
 
 		auto filter = GetFilterTextLower();
@@ -164,12 +159,6 @@ void ServicesView::BuildTable() {
 			indices.push_back(i);
 		}
 
-		auto specs = TableGetSortSpecs();
-		if (specs && specs->SpecsDirty) {
-			_specs = specs->Specs;
-			DoSort(_specs->ColumnIndex, _specs->SortDirection == ImGuiSortDirection_Ascending);
-			specs->SpecsDirty = false;
-		}
 
 		USES_CONVERSION;
 		ImGuiListClipper clipper;
@@ -218,7 +207,7 @@ void ServicesView::BuildTable() {
 				::StringCchPrintfA(buffer, sizeof(buffer), "##%d", i);
 
 				if (IsItemClicked()) {
-					LoggerView::AddLog(LoggerView::UserModeLog, str);
+					LoggerView::AddLog(LoggerView::UserModeLog, "%s", str.GetString());
 					_selectedService = s;
 				}
 				if (IsItemClicked(ImGuiMouseButton_Right))
@@ -337,8 +326,56 @@ void ServicesView::BuildTable() {
 }
 
 void ServicesView::BuildWindow() {
+	PollAsyncResults();
 	BuildToolBar();
 	BuildTable();
 }
 
 
+
+void ServicesView::PollAsyncResults() {
+	if (_localFuture.valid() && _localFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+		try {
+			auto result=_localFuture.get();
+			if (result.CanPublish()) {
+				_services=std::move(result.Value.Services); _binaryPaths=std::move(result.Value.Paths);
+				if (_selectedService) {
+					auto name=_selectedService->GetName(); _selectedService.reset();
+					for (auto& service:_services) if (service->GetName()==name) _selectedService=service;
+				}
+				if (_sortColumn>=0) DoSort(_sortColumn,_sortAscending);
+				MarkUpdated();
+			}
+		} catch (const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog,"Service refresh failed: %s",error.what()); }
+	}
+
+		// Check if async result is ready (non-blocking)
+		if (_remoteFetchPending && _remoteFuture.valid() &&
+			_remoteFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+			auto result = ConsumeViewResult(_remoteFuture,"ServicesView");
+			_remoteFetchPending = false;
+			if (!result.CanPublish()) return;
+			auto& netSvcs = result.Value;
+			_services.clear();
+			_remoteBinaryPaths.clear();
+			_services.reserve(netSvcs.size());
+			for (auto& ns : netSvcs) {
+				auto si = std::make_shared<WinSys::ServiceInfo>();
+				si->_name = Utf8ToWide(ns.Name);
+				si->_displayName = Utf8ToWide(ns.DisplayName);
+				si->_status.ProcessId = ns.ProcessId;
+				si->_status.Type = (WinSys::ServiceType)ns.Type;
+				si->_status.CurrentState = (WinSys::ServiceState)ns.CurrentState;
+				si->_status.ControlsAccepted = (WinSys::ServiceControlsAccepted)ns.ControlsAccepted;
+				if (ns.BinaryPath[0])
+					_remoteBinaryPaths[si->_name] = Utf8ToWide(ns.BinaryPath);
+				_services.push_back(si);
+			}
+			if (_sortColumn >= 0)
+				DoSort(_sortColumn, _sortAscending);
+			LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu services (remote)", _services.size());
+			MarkUpdated();
+		}
+}
+
+void ServicesView::ResetForTargetChange() { _services.clear(); _selectedService.reset(); _binaryPaths.clear(); _remoteBinaryPaths.clear(); _modalOpen = _killFailed = false; }

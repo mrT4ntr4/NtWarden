@@ -67,23 +67,23 @@ namespace WinSys {
 			return _processName;
 		}
 
-		uint64_t KernelTime;
-		uint64_t UserTime;
-		uint64_t CreateTime;
-		uint32_t WaitTime;
-		uint32_t Id, ProcessId;
-		int32_t Priority;
-		int32_t BasePriority;
-		uint32_t ContextSwitches;
-		ThreadState ThreadState;
-		WaitReason WaitReason;
-		float CPU;
-		void* StartAddress;
-		void* StackBase, *StackLimit;
-		void* Win32StartAddress;
-		void* TebBase;
+		uint64_t KernelTime{};
+		uint64_t UserTime{};
+		uint64_t CreateTime{};
+		uint32_t WaitTime{};
+		uint32_t Id{}, ProcessId{};
+		int32_t Priority{};
+		int32_t BasePriority{};
+		uint32_t ContextSwitches{};
+		ThreadState ThreadState{};
+		WaitReason WaitReason{};
+		float CPU{};
+		void* StartAddress{};
+		void* StackBase{}, *StackLimit{};
+		void* Win32StartAddress{};
+		void* TebBase{};
 
-		ProcessOrThreadKey Key;
+		ProcessOrThreadKey Key{};
 
 	private:
 		std::wstring _processName;

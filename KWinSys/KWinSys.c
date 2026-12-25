@@ -45,9 +45,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING registryPath) 
 	}
 
 	WinSysInitializeKernelLog();
+	WinSysInitializeModuleSnapshots();
 
 	DriverObject->DriverUnload = WinSysUnload;
-	DriverObject->MajorFunction[IRP_MJ_CREATE] = DriverObject->MajorFunction[IRP_MJ_CLOSE] = WinSysCreateClose;
+	DriverObject->MajorFunction[IRP_MJ_CREATE] = DriverObject->MajorFunction[IRP_MJ_CLOSE] =
+		DriverObject->MajorFunction[IRP_MJ_CLEANUP] = WinSysCreateClose;
 	DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = WinSysDeviceControl;
 
 	status = WinSysInitializeRuntime();
@@ -62,6 +64,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING registryPath) 
 void WinSysUnload(PDRIVER_OBJECT DriverObject) {
 	UNICODE_STRING symName = RTL_CONSTANT_STRING(L"\\??\\KWinSys");
 
+	WinSysShutdownModuleSnapshots();
 	WinSysShutdownKernelLog();
 	IoDeleteSymbolicLink(&symName);
 	IoDeleteDevice(DriverObject->DeviceObject);
@@ -69,7 +72,7 @@ void WinSysUnload(PDRIVER_OBJECT DriverObject) {
 
 NTSTATUS WinSysCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
 	UNREFERENCED_PARAMETER(DeviceObject);
-	return CompleteRequest(Irp, STATUS_SUCCESS, 0);
+	return WinSysModuleFileOperation(Irp, IoGetCurrentIrpStackLocation(Irp));
 }
 
 NTSTATUS WinSysDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {

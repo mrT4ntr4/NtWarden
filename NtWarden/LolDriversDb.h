@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <optional>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -38,13 +39,13 @@ namespace LolDriversDb {
 
 	// Current state
 	LoadState GetState();
-	const std::string& GetLastError();
+	std::string GetLastError();
 
-	// Lookup by SHA256 hash (lowercase hex). Returns nullptr if not found.
-	const VulnDriverInfo* LookupByHash(const std::string& sha256);
+	// Lookup by SHA256 hash (lowercase hex). Returns nullopt if not found.
+	std::optional<VulnDriverInfo> LookupByHash(const std::string& sha256);
 
-	// Lookup by driver filename (case-insensitive). Returns nullptr if not found.
-	const VulnDriverInfo* LookupByName(const std::string& driverName);
+	// Lookup by driver filename (case-insensitive). Returns nullopt if not found.
+	std::optional<VulnDriverInfo> LookupByName(const std::string& driverName);
 
 	// Get total number of known vulnerable driver entries
 	size_t GetEntryCount();

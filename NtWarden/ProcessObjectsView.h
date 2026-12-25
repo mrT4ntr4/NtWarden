@@ -5,14 +5,18 @@
 #include "ViewBase.h"
 #include <memory>
 #include <future>
+#include "TargetToken.h"
 
 class ProcessObjectsView : public ViewBase {
 public:
 	ProcessObjectsView();
 	void BuildWindow();
 	void RefreshProcesses();
+	void ResetForTargetChange();
+	void PollAsyncResults();
 
 private:
+	void PublishProcesses(const std::vector<KERNEL_PROCESS_ENTRY>& entries);
 	void BuildToolBar();
 	void BuildTable();
 	void BuildDetailsPanel();
@@ -55,16 +59,20 @@ private:
 
 	std::vector<std::shared_ptr<ProcessRow>> _processes;
 	std::shared_ptr<ProcessRow> _selectedProcess;
-	const ImGuiTableColumnSortSpecs* _specs = nullptr;
+	int _sortColumn{ -1 };
+	bool _sortAscending{ true };
 	bool _loaded{ false };
+	bool _processRefreshRequested{ false };
+	std::future<TargetResult<std::vector<KERNEL_PROCESS_ENTRY>>> _processFuture;
 
 	// PDB symbol resolution (async)
 	struct PdbResult {
+		TargetToken Target;
 		bool resolved{ false };
 		bool hasDetailedFields{ false };
 		std::string status;
 	};
-	static PdbResult ResolveEprocessOffsetsAsync();
+	static PdbResult ResolveEprocessOffsetsAsync(TargetToken target);
 	std::future<PdbResult> _pdbFuture;
 	std::unique_ptr<SymbolHelper> _symbolHelper;
 	bool _pdbOffsetsResolved{ false };
@@ -74,7 +82,7 @@ private:
 	std::string _pdbStatus;
 
 	// DKOM Cross-Check state (async)
-	std::future<DriverHelper::CrossCheckResult> _crossCheckFuture;
+	std::future<TargetResult<DriverHelper::CrossCheckResult>> _crossCheckFuture;
 	struct CrossCheckRow {
 		unsigned long ProcessId{ 0 };
 		unsigned long long EprocessAddress{ 0 };

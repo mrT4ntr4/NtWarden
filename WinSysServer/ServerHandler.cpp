@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "ServerHandler.h"
 #include <stdio.h>
+#include "../WinSys/CpuTiming.h"
 #include <intrin.h>
 #include <iphlpapi.h>
 #include <pdh.h>
@@ -41,11 +42,12 @@ static std::string WideToUtf8(const std::wstring& wide) {
 static std::wstring Utf8ToWide(const char* utf8) {
 	if (!utf8 || !utf8[0])
 		return {};
-	int size = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+	int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, nullptr, 0);
 	if (size <= 1)
 		return {};
-	std::wstring result(size - 1, L'\0');
-	MultiByteToWideChar(CP_UTF8, 0, utf8, -1, result.data(), size);
+	std::wstring result(size, L'\0');
+	MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, result.data(), size);
+	result.resize(size - 1);
 	return result;
 }
 
@@ -219,100 +221,6 @@ namespace {
 		return load * 100.0f;
 	}
 
-	std::wstring RegistryTypeToString(DWORD type) {
-		switch (type) {
-		case REG_SZ: return L"REG_SZ";
-		case REG_EXPAND_SZ: return L"REG_EXPAND_SZ";
-		case REG_BINARY: return L"REG_BINARY";
-		case REG_DWORD: return L"REG_DWORD";
-		case REG_MULTI_SZ: return L"REG_MULTI_SZ";
-		case REG_QWORD: return L"REG_QWORD";
-		default: return L"REG_UNKNOWN";
-		}
-	}
-
-	std::wstring BytesToHex(const BYTE* data, DWORD size, DWORD maxBytes = 32) {
-		std::wostringstream out;
-		auto count = (std::min)(size, maxBytes);
-		for (DWORD i = 0; i < count; i++) {
-			if (i)
-				out << L' ';
-			out << std::hex << std::uppercase;
-			out.width(2);
-			out.fill(L'0');
-			out << static_cast<unsigned>(data[i]);
-		}
-		if (size > maxBytes)
-			out << L" ...";
-		return out.str();
-	}
-
-	std::wstring MultiSzToText(const wchar_t* text, size_t chars) {
-		std::wstring result;
-		size_t index = 0;
-		while (index < chars && text[index] != L'\0') {
-			auto* current = text + index;
-			size_t len = wcslen(current);
-			if (!result.empty())
-				result += L" | ";
-			result.append(current, len);
-			index += len + 1;
-		}
-		return result;
-	}
-
-	std::wstring RegDataToString(DWORD type, const BYTE* data, DWORD size) {
-		if (data == nullptr || size == 0)
-			return {};
-
-		switch (type) {
-		case REG_SZ:
-		case REG_EXPAND_SZ:
-			return std::wstring(reinterpret_cast<const wchar_t*>(data));
-		case REG_MULTI_SZ:
-			return MultiSzToText(reinterpret_cast<const wchar_t*>(data), size / sizeof(wchar_t));
-		case REG_DWORD:
-			if (size >= sizeof(DWORD)) {
-				auto value = *reinterpret_cast<const DWORD*>(data);
-				wchar_t buffer[64]{};
-				swprintf_s(buffer, L"0x%08X (%u)", value, value);
-				return buffer;
-			}
-			break;
-		case REG_QWORD:
-			if (size >= sizeof(ULONGLONG)) {
-				auto value = *reinterpret_cast<const ULONGLONG*>(data);
-				wchar_t buffer[64]{};
-				swprintf_s(buffer, L"0x%016llX (%llu)", value, value);
-				return buffer;
-			}
-			break;
-		}
-
-		return BytesToHex(data, size);
-	}
-
-	std::wstring RegDataToEditString(DWORD type, const BYTE* data, DWORD size) {
-		if (data == nullptr || size == 0)
-			return {};
-
-		switch (type) {
-		case REG_SZ:
-		case REG_EXPAND_SZ:
-			return std::wstring(reinterpret_cast<const wchar_t*>(data));
-		case REG_DWORD:
-			if (size >= sizeof(DWORD))
-				return std::to_wstring(*reinterpret_cast<const DWORD*>(data));
-			break;
-		case REG_QWORD:
-			if (size >= sizeof(ULONGLONG))
-				return std::to_wstring(*reinterpret_cast<const ULONGLONG*>(data));
-			break;
-		}
-
-		return {};
-	}
-
 	bool ResolveRegistryRootAndSubKey(const std::wstring& fullPath, HKEY& rootKey, std::wstring& subKey) {
 		struct RootMap {
 			const wchar_t* Name;
@@ -329,7 +237,8 @@ namespace {
 
 		for (const auto& root : roots) {
 			size_t len = wcslen(root.Name);
-			if (_wcsnicmp(fullPath.c_str(), root.Name, len) == 0) {
+			if (_wcsnicmp(fullPath.c_str(), root.Name, len) == 0 &&
+				(fullPath.size() == len || (fullPath.size() > len && fullPath[len] == L'\\'))) {
 				rootKey = root.Key;
 				if (fullPath.size() > len + 1 && fullPath[len] == L'\\')
 					subKey = fullPath.substr(len + 1);
@@ -346,26 +255,97 @@ ServerHandler::ServerHandler() {
 	_tracker.SetTrackingFlags(WinSys::ConnectionType::All);
 }
 
+namespace {
+bool WaitForSocket(SOCKET sock, bool writing, std::chrono::steady_clock::time_point deadline) {
+	auto left =
+	    std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now()).count();
+	if (left <= 0)
+		return false;
+	timeval timeout{static_cast<long>(left / 1000000), static_cast<long>(left % 1000000)};
+	fd_set set, errors;
+	FD_ZERO(&set);
+	FD_SET(sock, &set);
+	FD_ZERO(&errors);
+	FD_SET(sock, &errors);
+	return select(0, writing ? nullptr : &set, writing ? &set : nullptr, &errors, &timeout) > 0 &&
+	       !FD_ISSET(sock, &errors);
+}
+uint32_t ExpectedRequestSize(uint32_t type) {
+	switch (type) {
+	case MSG_REQ_CALLBACKS:
+		return sizeof(CALLBACK_QUERY);
+	case MSG_REQ_MODULE_PAGES:
+		return sizeof(MODULE_PAGE_REQUEST);
+	case MSG_REQ_EPROCESS_OFFSETS:
+		return sizeof(EPROCESS_OFFSETS);
+	case MSG_REQ_REGISTRY_ENUM:
+		return sizeof(RegistryEnumRequestNet);
+	case MSG_REQ_IRP_DISPATCH:
+		return sizeof(IrpDispatchRequestNet);
+	case MSG_REQ_FILTER_INSTANCES:
+		return sizeof(FilterInstanceRequestNet);
+	case MSG_REQ_OBJ_DIRECTORY:
+		return sizeof(ObjDirectoryRequestNet);
+	case MSG_REQ_MEMORY_READ:
+		return sizeof(MemoryReadRequestNet);
+	case MSG_REQ_MEMORY_WRITE:
+		return sizeof(MemoryWriteRequestNet);
+	default:
+		return 0;
+	}
+}
+template <size_t N> bool ValidText(const char (&text)[N]) {
+	return memchr(text, 0, N) &&
+	       (!text[0] || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, nullptr, 0) > 0);
+}
+bool ValidRequest(uint32_t type, const std::vector<uint8_t> &bytes) {
+	switch (type) {
+	case MSG_REQ_REGISTRY_ENUM: {
+		const auto &r = *reinterpret_cast<const RegistryEnumRequestNet *>(bytes.data());
+		return (r.QueryType == 1 || r.QueryType == 2) && ValidText(r.Path);
+	}
+	case MSG_REQ_IRP_DISPATCH:
+		return ValidText(reinterpret_cast<const IrpDispatchRequestNet *>(bytes.data())->DriverName);
+	case MSG_REQ_FILTER_INSTANCES:
+		return ValidText(reinterpret_cast<const FilterInstanceRequestNet *>(bytes.data())->FilterName);
+	case MSG_REQ_OBJ_DIRECTORY:
+		return ValidText(reinterpret_cast<const ObjDirectoryRequestNet *>(bytes.data())->Path);
+	default:
+		return true;
+	}
+}
+} // namespace
 bool ServerHandler::RecvAll(SOCKET sock, void* buf, int len) {
-	char* ptr = (char*)buf;
-	int remaining = len;
-	while (remaining > 0) {
-		int n = recv(sock, ptr, remaining, 0);
-		if (n <= 0) return false;
+	auto ptr = static_cast<char *>(buf);
+	while (len > 0) {
+		if (!WaitForSocket(sock, false, _deadline))
+			return false;
+		int n = recv(sock, ptr, len, 0);
+		if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK)
+			continue;
+		if (n <= 0)
+			return false;
 		ptr += n;
-		remaining -= n;
+		len -= n;
 	}
 	return true;
 }
-
 bool ServerHandler::SendAll(SOCKET sock, const void* buf, int len) {
-	const char* ptr = (const char*)buf;
-	int remaining = len;
-	while (remaining > 0) {
-		int n = send(sock, ptr, remaining, 0);
-		if (n <= 0) return false;
+	auto ptr = static_cast<const char *>(buf);
+	while (len > 0) {
+		if (!WaitForSocket(sock, true, _deadline)) {
+			_transportFailed = true;
+			return false;
+		}
+		int n = send(sock, ptr, len, 0);
+		if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK)
+			continue;
+		if (n <= 0) {
+			_transportFailed = true;
+			return false;
+		}
 		ptr += n;
-		remaining -= n;
+		len -= n;
 	}
 	return true;
 }
@@ -422,7 +402,11 @@ static const char* MessageName(uint32_t msgType) {
 }
 
 bool ServerHandler::SendResponse(SOCKET sock, uint32_t msgType, uint32_t status, const void* data, uint32_t dataSize) {
-	const char* name = MessageName(msgType);
+	if (dataSize > WINSYS_MAX_RESPONSE_BYTES || (dataSize && !data)) {
+		_transportFailed = true;
+		return false;
+	}
+	const char *name = MessageName(msgType);
 	if (status == WINSYS_STATUS_OK)
 		printf("    [>] %-24s | %u bytes\n", name, dataSize);
 	else if (status == WINSYS_STATUS_NO_DRIVER)
@@ -444,21 +428,36 @@ bool ServerHandler::SendResponse(SOCKET sock, uint32_t msgType, uint32_t status,
 }
 
 void ServerHandler::HandleClient(SOCKET clientSocket) {
+	_moduleSnapshot.clear();
+	_moduleSnapshotValid = false;
+	_transportFailed = false;
+	u_long nonblocking = 1;
+	if (ioctlsocket(clientSocket, FIONBIO, &nonblocking) != 0)
+		return;
+	// Serial request deadline bounds idle/header/body/send waits. It cannot
+	// preempt synchronous OS or driver collection performed by a handler.
 	while (true) {
+		_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
 		WinSysMessageHeader header{};
 		if (!RecvAll(clientSocket, &header, sizeof(header)))
 			break;
 
+		if (header.Status != 0 || header.MessageType < MSG_REQ_PING || header.MessageType > MSG_REQ_HYPERVISOR_HOOKS ||
+		    header.MessageType == 0x116 || header.DataSize > WINSYS_MAX_REQUEST_BYTES ||
+		    header.DataSize != ExpectedRequestSize(header.MessageType))
+			break;
 		// Read payload if any
 		std::vector<uint8_t> payload;
 		if (header.DataSize > 0) {
-			if (header.DataSize > 64 * 1024 * 1024) // 64MB sanity limit
+			if (header.DataSize > WINSYS_MAX_REQUEST_BYTES)
 				break;
 			payload.resize(header.DataSize);
 			if (!RecvAll(clientSocket, payload.data(), header.DataSize))
 				break;
 		}
 
+		if (!ValidRequest(header.MessageType, payload))
+			break;
 		switch (header.MessageType) {
 		case MSG_REQ_PING:
 			HandlePing(clientSocket);
@@ -600,7 +599,11 @@ void ServerHandler::HandleClient(SOCKET clientSocket) {
 			SendResponse(clientSocket, header.MessageType + 0x100, WINSYS_STATUS_ERROR, nullptr, 0);
 			break;
 		}
+		if (_transportFailed)
+			break;
 	}
+	_moduleSnapshot.clear();
+	_moduleSnapshotValid = false;
 }
 
 void ServerHandler::HandleSysInfo(SOCKET sock) {
@@ -668,6 +671,10 @@ void ServerHandler::HandlePing(SOCKET sock) {
 
 void ServerHandler::HandleProcesses(SOCKET sock) {
 	_pm.EnumProcesses();
+	if (!_pm.LastEnumerationSucceeded()) {
+		SendResponse(sock, MSG_RESP_PROCESSES, WINSYS_STATUS_ERROR, nullptr, 0);
+		return;
+	}
 	auto& processes = _pm.GetProcesses();
 
 	std::vector<ProcessInfoNet> netProcs;
@@ -715,7 +722,12 @@ void ServerHandler::HandleProcesses(SOCKET sock) {
 }
 
 void ServerHandler::HandleServices(SOCKET sock) {
-	auto services = WinSys::ServiceManager::EnumServices();
+	bool succeeded = false;
+	auto services = WinSys::ServiceManager::EnumServices(WinSys::ServiceEnumType::All, &succeeded);
+	if (!succeeded) {
+		SendResponse(sock, MSG_RESP_SERVICES, WINSYS_STATUS_ERROR, nullptr, 0);
+		return;
+	}
 
 	std::vector<ServiceInfoNet> netSvcs;
 	netSvcs.reserve(services.size());
@@ -749,7 +761,10 @@ void ServerHandler::HandleServices(SOCKET sock) {
 }
 
 void ServerHandler::HandleConnections(SOCKET sock) {
-	_tracker.EnumConnections();
+	if (_tracker.EnumConnections() < 0) {
+		SendResponse(sock, MSG_RESP_CONNECTIONS, WINSYS_STATUS_ERROR, nullptr, 0);
+		return;
+	}
 	auto& connections = _tracker.GetConnections();
 
 	std::vector<ConnectionNet> netConns;
@@ -794,8 +809,15 @@ void ServerHandler::HandleCallbacks(SOCKET sock, const void* payload, uint32_t s
 	if (size >= sizeof(CALLBACK_QUERY))
 		memcpy(&query, payload, sizeof(CALLBACK_QUERY));
 
-	MODULE_INFO* callbacks = DriverHelper::GetCallbacks(query);
-	SendResponse(sock, MSG_RESP_CALLBACKS, WINSYS_STATUS_OK, callbacks, sizeof(MODULE_INFO) * 200);
+	bool succeeded = false;
+	auto snapshot = DriverHelper::GetCallbackSnapshot(query, &succeeded);
+	if (!succeeded || snapshot.size() > 200) {
+		SendResponse(sock, MSG_RESP_CALLBACKS, WINSYS_STATUS_ERROR, nullptr, 0);
+		return;
+	}
+	MODULE_INFO callbacks[200]{};
+	std::copy(snapshot.begin(), snapshot.end(), callbacks);
+	SendResponse(sock, MSG_RESP_CALLBACKS, WINSYS_STATUS_OK, callbacks, sizeof(callbacks));
 }
 
 void ServerHandler::HandleSSDT(SOCKET sock) {
@@ -804,7 +826,9 @@ void ServerHandler::HandleSSDT(SOCKET sock) {
 		return;
 	}
 
-	ULONG_PTR* ssdt = DriverHelper::GetSSDT();
+	bool succeeded = false;
+	ULONG_PTR* ssdt = DriverHelper::GetSSDT(&succeeded);
+	if (!succeeded) { SendResponse(sock, MSG_RESP_SSDT, WINSYS_STATUS_ERROR, nullptr, 0); return; }
 	SendResponse(sock, MSG_RESP_SSDT, WINSYS_STATUS_OK, ssdt, sizeof(ULONG_PTR) * 500);
 }
 
@@ -824,7 +848,9 @@ void ServerHandler::HandleProcessObjects(SOCKET sock) {
 		return;
 	}
 
-	auto objects = DriverHelper::GetProcessObjects();
+	bool succeeded = false;
+	auto objects = DriverHelper::GetProcessObjects(&succeeded);
+	if (!succeeded) { SendResponse(sock, MSG_RESP_PROCESS_OBJECTS, WINSYS_STATUS_ERROR, nullptr, 0); return; }
 	uint32_t dataSize = (uint32_t)(objects.size() * sizeof(KERNEL_PROCESS_ENTRY));
 	SendResponse(sock, MSG_RESP_PROCESS_OBJECTS, WINSYS_STATUS_OK, objects.data(), dataSize);
 }
@@ -835,47 +861,44 @@ void ServerHandler::HandleDriverVersion(SOCKET sock) {
 }
 
 void ServerHandler::HandleModuleSnapshot(SOCKET sock) {
+	_moduleSnapshot.clear();
+	_moduleSnapshotValid = false;
 	if (!DriverHelper::IsDriverLoaded()) {
 		SendResponse(sock, MSG_RESP_MODULE_SNAPSHOT, WINSYS_STATUS_NO_DRIVER, nullptr, 0);
 		return;
 	}
-
-	unsigned long count = 0;
-	bool ok = DriverHelper::CreateModuleSnapshot(count);
-	uint32_t status = ok ? WINSYS_STATUS_OK : WINSYS_STATUS_ERROR;
-	SendResponse(sock, MSG_RESP_MODULE_SNAPSHOT, status, &count, sizeof(count));
-}
-
-void ServerHandler::HandleModulePages(SOCKET sock, const void* payload, uint32_t size) {
-	if (!DriverHelper::IsDriverLoaded() || size < sizeof(MODULE_PAGE_REQUEST)) {
-		SendResponse(sock, MSG_RESP_MODULE_PAGES, WINSYS_STATUS_NO_DRIVER, nullptr, 0);
+	bool ok = false;
+	_moduleSnapshot = DriverHelper::GetModuleSnapshot(&ok);
+	if (!ok || _moduleSnapshot.size() > WINSYS_MAX_RESPONSE_BYTES / sizeof(KERNEL_MODULE_ENTRY)) {
+		_moduleSnapshot.clear();
+		SendResponse(sock, MSG_RESP_MODULE_SNAPSHOT, WINSYS_STATUS_ERROR, nullptr, 0);
 		return;
 	}
-
+	_moduleSnapshotValid = true;
+	auto count = static_cast<unsigned long>(_moduleSnapshot.size());
+	SendResponse(sock, MSG_RESP_MODULE_SNAPSHOT, WINSYS_STATUS_OK, &count, sizeof(count));
+}
+void ServerHandler::HandleModulePages(SOCKET sock, const void *payload, uint32_t size) {
 	MODULE_PAGE_REQUEST request{};
-	memcpy(&request, payload, sizeof(MODULE_PAGE_REQUEST));
-
-	if (request.Count > 4096) {
+	if (size != sizeof(request)) {
 		SendResponse(sock, MSG_RESP_MODULE_PAGES, WINSYS_STATUS_ERROR, nullptr, 0);
 		return;
 	}
-
-	std::vector<KERNEL_MODULE_ENTRY> entries(request.Count);
-	unsigned long returnedCount = 0;
-	bool ok = DriverHelper::QueryModulePage(request.StartIndex, request.Count, entries.data(), returnedCount);
-
-	if (ok) {
-		uint32_t dataSize = returnedCount * sizeof(KERNEL_MODULE_ENTRY);
-		SendResponse(sock, MSG_RESP_MODULE_PAGES, WINSYS_STATUS_OK, entries.data(), dataSize);
-	}
-	else {
+	memcpy(&request, payload, sizeof(request));
+	if (!_moduleSnapshotValid || request.Count > 4096 || request.StartIndex > _moduleSnapshot.size() ||
+	    request.StartIndex > ULONG_MAX - request.Count) {
 		SendResponse(sock, MSG_RESP_MODULE_PAGES, WINSYS_STATUS_ERROR, nullptr, 0);
+		return;
 	}
+	size_t count = (std::min)(size_t(request.Count), _moduleSnapshot.size() - request.StartIndex);
+	SendResponse(sock, MSG_RESP_MODULE_PAGES, WINSYS_STATUS_OK,
+	             count ? _moduleSnapshot.data() + request.StartIndex : nullptr,
+	             static_cast<uint32_t>(count * sizeof(KERNEL_MODULE_ENTRY)));
 }
-
 void ServerHandler::HandleReleaseSnapshot(SOCKET sock) {
-	bool ok = DriverHelper::ReleaseModuleSnapshot();
-	SendResponse(sock, MSG_RESP_RELEASE_SNAPSHOT, ok ? WINSYS_STATUS_OK : WINSYS_STATUS_ERROR, nullptr, 0);
+	_moduleSnapshot.clear();
+	_moduleSnapshotValid = false;
+	SendResponse(sock, MSG_RESP_RELEASE_SNAPSHOT, WINSYS_STATUS_OK, nullptr, 0);
 }
 
 void ServerHandler::HandleEprocessOffsets(SOCKET sock, const void* payload, uint32_t size) {
@@ -1071,13 +1094,22 @@ void ServerHandler::HandleRegistryEnum(SOCKET sock, const void* payload, uint32_
 			return;
 		}
 
+		if (subKeyCount > WINSYS_MAX_RESPONSE_BYTES / sizeof(RegistryKeyNet) || maxSubKeyLen > 32767) {
+			RegCloseKey(openedKey);
+			SendResponse(sock, MSG_RESP_REGISTRY_ENUM, WINSYS_STATUS_ERROR, nullptr, 0);
+			return;
+		}
 		std::vector<RegistryKeyNet> keys;
 		keys.reserve(subKeyCount);
 		std::vector<wchar_t> name(maxSubKeyLen + 1);
 		for (DWORD index = 0; index < subKeyCount; index++) {
 			DWORD chars = static_cast<DWORD>(name.size());
-			if (::RegEnumKeyExW(openedKey, index, name.data(), &chars, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
-				continue;
+			if (::RegEnumKeyExW(openedKey, index, name.data(), &chars, nullptr, nullptr, nullptr, nullptr) !=
+			    ERROR_SUCCESS) {
+				RegCloseKey(openedKey);
+				SendResponse(sock, MSG_RESP_REGISTRY_ENUM, WINSYS_STATUS_ERROR, nullptr, 0);
+				return;
+			}
 
 			RegistryKeyNet key{};
 			auto utf8 = WideToUtf8(std::wstring(name.data(), chars));
@@ -1097,20 +1129,33 @@ void ServerHandler::HandleRegistryEnum(SOCKET sock, const void* payload, uint32_
 			return;
 		}
 
+		if (valueCount > WINSYS_MAX_RESPONSE_BYTES / sizeof(RegistryValueNet) ||
+		    maxValueDataLen > WINSYS_MAX_RESPONSE_BYTES || maxValueNameLen > 32767) {
+			RegCloseKey(openedKey);
+			SendResponse(sock, MSG_RESP_REGISTRY_ENUM, WINSYS_STATUS_ERROR, nullptr, 0);
+			return;
+		}
 		std::vector<RegistryValueNet> values;
 		values.reserve(valueCount);
 		std::vector<wchar_t> valueName(maxValueNameLen + 2);
-		std::vector<BYTE> data(maxValueDataLen + sizeof(wchar_t) * 2);
+		std::vector<BYTE> data((std::max)(DWORD(1), maxValueDataLen));
 		for (DWORD index = 0; index < valueCount; index++) {
 			DWORD nameChars = static_cast<DWORD>(valueName.size());
 			DWORD dataBytes = static_cast<DWORD>(data.size());
 			DWORD type = 0;
-			if (::RegEnumValueW(openedKey, index, valueName.data(), &nameChars, nullptr, &type, data.data(), &dataBytes) != ERROR_SUCCESS)
-				continue;
+			if (::RegEnumValueW(openedKey, index, valueName.data(), &nameChars, nullptr, &type, data.data(),
+			                    &dataBytes) != ERROR_SUCCESS ||
+			    dataBytes > data.size()) {
+				RegCloseKey(openedKey);
+				SendResponse(sock, MSG_RESP_REGISTRY_ENUM, WINSYS_STATUS_ERROR, nullptr, 0);
+				return;
+			}
 
 			RegistryValueNet value{};
 			value.Type = type;
 			value.IsDefault = nameChars == 0 ? 1u : 0u;
+			// Raw length-delimited prefix. A capacity-sized value is a potentially
+			// truncated preview; clients must not use it to replace the original.
 			value.DataSize = (std::min)(dataBytes, (DWORD)sizeof(value.Data));
 			auto displayName = value.IsDefault ? std::string("(Default)") : WideToUtf8(std::wstring(valueName.data(), nameChars));
 			strncpy_s(value.Name, sizeof(value.Name), displayName.c_str(), _TRUNCATE);
@@ -1644,7 +1689,8 @@ void ServerHandler::HandleObjDirectory(SOCKET sock, const void* payload, uint32_
 	BOOLEAN restart = TRUE;
 	ULONG returnLength = 0;
 
-	while (::NtQueryDirectoryObject(hDir, buffer, sizeof(buffer), FALSE, restart, &context, &returnLength) == 0) {
+	while ((status = ::NtQueryDirectoryObject(hDir, buffer, sizeof(buffer), FALSE, restart, &context, &returnLength)) >=
+	       0) {
 		restart = FALSE;
 		auto* entry = (OBJECT_DIRECTORY_INFORMATION*)buffer;
 		while (entry->Name.Buffer) {
@@ -1683,7 +1729,12 @@ void ServerHandler::HandleObjDirectory(SOCKET sock, const void* payload, uint32_
 		}
 	}
 	::NtClose(hDir);
-	SendResponse(sock, MSG_RESP_OBJ_DIRECTORY, WINSYS_STATUS_OK, netEntries.data(), static_cast<uint32_t>(netEntries.size() * sizeof(ObjectEntryNet)));
+	if (status != STATUS_NO_MORE_ENTRIES) {
+		SendResponse(sock, MSG_RESP_OBJ_DIRECTORY, WINSYS_STATUS_ERROR, nullptr, 0);
+		return;
+	}
+	SendResponse(sock, MSG_RESP_OBJ_DIRECTORY, WINSYS_STATUS_OK, netEntries.data(),
+	             static_cast<uint32_t>(netEntries.size() * sizeof(ObjectEntryNet)));
 }
 
 void ServerHandler::HandleNtdllFunctions(SOCKET sock) {
@@ -1917,13 +1968,13 @@ void ServerHandler::HandleMemoryRead(SOCKET sock, const void* payload, uint32_t 
 		return;
 	}
 	MEMORY_READ_RESULT driverResult{};
-	if (DriverHelper::MemoryRead(driverReq, driverResult)) {
+	if (DriverHelper::MemoryRead(driverReq, driverResult) && driverResult.BytesRead <= driverReq.Size &&
+	    driverResult.BytesRead <= sizeof(driverResult.Data)) {
 		MemoryReadResponseNet resp{};
 		resp.BytesRead = driverResult.BytesRead;
 		memcpy(resp.Data, driverResult.Data, driverResult.BytesRead);
 		SendResponse(sock, MSG_RESP_MEMORY_READ, WINSYS_STATUS_OK, &resp, sizeof(resp));
-	}
-	else {
+	} else {
 		SendResponse(sock, MSG_RESP_MEMORY_READ, WINSYS_STATUS_ERROR, nullptr, 0);
 	}
 }
@@ -1949,12 +2000,11 @@ void ServerHandler::HandleMemoryWrite(SOCKET sock, const void* payload, uint32_t
 	}
 	memcpy(driverReq.Data, req->Data, driverReq.Size);
 	MEMORY_WRITE_RESULT driverResult{};
-	if (DriverHelper::MemoryWrite(driverReq, driverResult)) {
+	if (DriverHelper::MemoryWrite(driverReq, driverResult) && driverResult.BytesWritten <= driverReq.Size) {
 		MemoryWriteResponseNet resp{};
 		resp.BytesWritten = driverResult.BytesWritten;
 		SendResponse(sock, MSG_RESP_MEMORY_WRITE, WINSYS_STATUS_OK, &resp, sizeof(resp));
-	}
-	else {
+	} else {
 		SendResponse(sock, MSG_RESP_MEMORY_WRITE, WINSYS_STATUS_ERROR, nullptr, 0);
 	}
 }
@@ -1981,37 +2031,24 @@ void ServerHandler::HandleCiPolicy(SOCKET sock) {
 
 void ServerHandler::HandleHypervisorHooks(SOCKET sock) {
 	std::vector<HypervisorHookEntryNet> entries;
-	int cpuInfo[4]{};
-
-	// Baseline rdtsc
-	unsigned long long baselineTotal = 0;
-	for (int i = 0; i < 1000; i++) {
-		unsigned long long s = __rdtsc();
-		unsigned long long e = __rdtsc();
-		baselineTotal += (e - s);
-	}
-	unsigned long long baselineCycles = baselineTotal / 1000;
-
+	const auto baselineCycles = CpuTiming::MeasureAverage(1000, [] {});
 	struct { int leaf; const char* name; unsigned long long threshold; } leaves[] = {
 		{ 0,          "CPUID (leaf 0)",          1000 },
 		{ 1,          "CPUID (leaf 1)",          1000 },
 		{ 0x40000000, "CPUID (leaf 0x40000000)", 1500 },
-		{ 0x80000001, "CPUID (leaf 0x80000001)", 1000 },
+		{ static_cast<int>(0x80000001u), "CPUID (leaf 0x80000001)", 1000 },
 	};
 
 	for (auto& l : leaves) {
-		unsigned long long total = 0;
-		for (int i = 0; i < 1000; i++) {
-			unsigned long long s = __rdtsc();
-			__cpuid(cpuInfo, l.leaf);
-			unsigned long long e = __rdtsc();
-			total += (e - s);
-		}
+		const auto cycles = CpuTiming::MeasureAverage(1000, [&] {
+			int registers[4];
+			__cpuid(registers, l.leaf);
+		});
 		HypervisorHookEntryNet entry{};
 		strncpy_s(entry.FunctionName, sizeof(entry.FunctionName), l.name, _TRUNCATE);
-		entry.AvgCycles = total / 1000;
+		entry.AvgCycles = cycles;
 		entry.BaselineCycles = baselineCycles;
-		entry.TimingAnomaly = (entry.AvgCycles > l.threshold) ? 1 : 0;
+		entry.TimingAnomaly = (baselineCycles != 0 && cycles > l.threshold) ? 1 : 0;
 		entries.push_back(entry);
 	}
 

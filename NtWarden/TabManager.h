@@ -31,6 +31,8 @@
 
 #include "WindowsVersionDetector.h"
 #include <future>
+#include "RenderPolicy.h"
+#include "TargetToken.h"
 
 enum class Theme {
 	Classic,
@@ -45,6 +47,8 @@ public:
 	TabManager();
 
 	void BuildMainMenu();
+	void PollAsyncResults();
+	void Shutdown();
 	void BuildTabs();
 	void BuildOptionsMenu();
 	void BuildDriverMenu();
@@ -57,6 +61,7 @@ public:
 	void BuildKernelModeContent();
 	void BuildPerformanceOverlay();
 	bool IsPerformanceOverlayEnabled() const;
+	bool IsPerformanceOverlayVisible() const;
 	Theme GetTheme() const { return _theme; }
 
 	void AddWindow(std::shared_ptr<WindowProperties> window);
@@ -96,7 +101,20 @@ private:
 
 	WindowsBuildInfo _buildInfo;
 	Theme _theme = Theme::NeonBlueGreen;
-	bool _alwaysOnTop;
+	struct DriverStatus { bool Installed=false,Loaded=false; USHORT Version=0; uint64_t Revision=0; };
+	DriverStatus _driver;
+	bool _driverReady=false;
+	uint64_t _driverRevision=0;
+	void InvalidateDriverStatus() { ++_driverRevision; _driverReady=false; _driverDeadline.Reset(); }
+	bool _elevated=false;
+	UiDeadline _driverDeadline;
+	uint64_t _targetGeneration=0;
+	std::future<TargetResult<DriverStatus>> _driverFuture;
+	struct KernelLogs { std::vector<KERNEL_LOG_ENTRY> Entries; unsigned long Next=0; };
+	std::future<TargetResult<KernelLogs>> _kernelLogFuture;
+	void SyncTarget();
+	void PollDriverStatus();
+	bool _alwaysOnTop=false;
 	bool _performanceOverlayEnabled{ false };
 	float _performanceOverlayAlpha{ 0.38f };
 	bool _performanceOverlayCompact{ true };
@@ -108,7 +126,7 @@ private:
 	int _remotePort{ 50002 };
 
 	// Async remote connect
-	std::future<bool> _remoteConnectFuture;
+	std::future<TargetResult<SysInfoNet>> _remoteConnectFuture;
 	bool _remoteConnectPending{ false };
 	unsigned long _nextKernelLogSequence{ 0 };
 	unsigned long _lastKernelLogSequenceSeen{ 0 };

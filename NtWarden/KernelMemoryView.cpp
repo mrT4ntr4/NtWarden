@@ -5,6 +5,8 @@
 #include "ImGuiExt.h"
 #include "NativeSystem.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
+#include "RenderPolicy.h"
 #include "LoggerView.h"
 
 namespace {
@@ -39,12 +41,32 @@ namespace {
 KernelMemoryView::KernelMemoryView() : ViewBase(5000) {
 }
 
-void KernelMemoryView::Refresh() {
-	_bigPool.clear();
-	_poolTags.clear();
+void KernelMemoryView::Refresh() { _refreshRequested=true; PollAsyncResults(); }
+void KernelMemoryView::PollAsyncResults() {
+ if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_refreshFuture.get(); if(result.CanPublish()) { _bigPool=std::move(result.Value._bigPool); _poolTags=std::move(result.Value._poolTags); _refreshFailed=false; MarkUpdated(); } else if(result.Target.IsCurrent()) _refreshFailed=true; }
+  catch(const std::exception& error) { _refreshFailed=true; LoggerView::AddLog(LoggerView::UserModeLog,"KernelMemoryView refresh failed: %s",error.what()); }
+ }
+ if(_refreshFuture.valid() || !_refreshRequested) return;
+ _refreshRequested=false; auto target=TargetToken::Capture();
+ _refreshFuture=std::async(std::launch::async,[target] { auto result=Collect(target); WakeUi(); return result; }); MarkUpdated();
+}
 
-	if (RemoteClient::IsConnected()) {
+TargetResult<KernelMemoryView::Snapshot> KernelMemoryView::Collect(TargetToken target) {
+	TargetResult<Snapshot> result{target};
+	if(!target.IsCurrent()) return result;
+	auto& _bigPool=result.Value._bigPool;
+	auto& _poolTags=result.Value._poolTags;
+
+	if (target.Remote) {
 		auto remoteBigPool = RemoteClient::GetBigPool();
+		const bool firstOk = RemoteClient::LastRequestSucceeded();
+		if (!firstOk || !target.IsCurrent()) return result;
+		auto remotePoolTags = RemoteClient::GetPoolTags();
+		const bool secondOk = RemoteClient::LastRequestSucceeded();
+		if (!secondOk || !target.IsCurrent()) return result;
+		_bigPool.clear();
+		_poolTags.clear();
 		_bigPool.reserve(remoteBigPool.size());
 		for (const auto& entry : remoteBigPool) {
 			BigPoolRow row{};
@@ -56,7 +78,7 @@ void KernelMemoryView::Refresh() {
 			_bigPool.push_back(std::move(row));
 		}
 
-		auto remotePoolTags = RemoteClient::GetPoolTags();
+
 		_poolTags.reserve(remotePoolTags.size());
 		for (const auto& entry : remotePoolTags) {
 			PoolTagRow row{};
@@ -71,7 +93,12 @@ void KernelMemoryView::Refresh() {
 		}
 	}
 	else {
-		if (auto buffer = QuerySystemInfoBuffer(SystemBigPoolInformationClass); !buffer.empty()) {
+		_bigPool.clear();
+		_poolTags.clear();
+		auto bigPoolBuffer=QuerySystemInfoBuffer(SystemBigPoolInformationClass);
+		auto tagBuffer=QuerySystemInfoBuffer(SystemPoolTagInformationClass);
+		if(bigPoolBuffer.empty() || tagBuffer.empty()) return result;
+		if (auto& buffer=bigPoolBuffer; !buffer.empty()) {
 			auto info = reinterpret_cast<PSYSTEM_BIGPOOL_INFORMATION>(buffer.data());
 			_bigPool.reserve(info->Count);
 			for (ULONG i = 0; i < info->Count; i++) {
@@ -86,7 +113,7 @@ void KernelMemoryView::Refresh() {
 			}
 		}
 
-		if (auto buffer = QuerySystemInfoBuffer(SystemPoolTagInformationClass); !buffer.empty()) {
+		if (auto& buffer=tagBuffer; !buffer.empty()) {
 			auto info = reinterpret_cast<PSYSTEM_POOLTAG_INFORMATION>(buffer.data());
 			_poolTags.reserve(info->Count);
 			for (ULONG i = 0; i < info->Count; i++) {
@@ -114,9 +141,15 @@ void KernelMemoryView::Refresh() {
 	}
 
 	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu big pool entries, %zu pool tags", _bigPool.size(), _poolTags.size());
+
+	result.Succeeded=true; return result;
 }
 
 void KernelMemoryView::BuildWindow() {
+	if(_refreshFuture.valid()) ImGui::TextDisabled("Refreshing...");
+	else if(_refreshFailed) ImGui::TextDisabled("Refresh failed; cached data retained. Use Refresh to retry.");
+	else ImGui::TextUnformatted(" ");
+	PollAsyncResults();
 	BuildToolBar();
 
 	if (IsUpdateDue()) {
@@ -175,7 +208,7 @@ void KernelMemoryView::BuildSummary() {
 void KernelMemoryView::BuildBigPoolTable() {
 	auto filter = GetFilterTextLower();
 	if (ImGui::BeginTable("##BigPoolTable", 5,
-		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable)) {
 		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableSetupColumn("Address");
@@ -210,7 +243,7 @@ void KernelMemoryView::BuildBigPoolTable() {
 void KernelMemoryView::BuildPoolTagTable() {
 	auto filter = GetFilterTextLower();
 	if (ImGui::BeginTable("##PoolTagTable", 7,
-		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable)) {
 		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableSetupColumn("Tag");
@@ -247,3 +280,5 @@ void KernelMemoryView::BuildPoolTagTable() {
 		ImGui::EndTable();
 	}
 }
+
+void KernelMemoryView::ResetForTargetChange() { _refreshRequested=_refreshFailed=false; _bigPool.clear(); _poolTags.clear(); }

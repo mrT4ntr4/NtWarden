@@ -14,6 +14,7 @@ namespace WinSys {
 		~ProcessVMTracker();
 
 		bool IsValid() const;
+		bool LastEnumerationSucceeded() const;
 		const std::vector<std::shared_ptr<MemoryRegionItem>>& GetRegions() const;
 		const std::vector<std::shared_ptr<MemoryRegionItem>>& GetNewRegions() const;
 		const std::vector<std::shared_ptr<MemoryRegionItem>>& GetOldRegions() const;
@@ -28,6 +29,6 @@ namespace WinSys {
 template<>
 struct std::hash<WinSys::MemoryRegionItem> {
 	size_t operator()(const WinSys::MemoryRegionItem& key) const {
-		return (size_t)key.BaseAddress ^ key.Protect ^ key.State;
+		return (size_t)key.BaseAddress ^ key.RegionSize ^ key.Protect ^ key.State ^ key.Type;
 	}
 };

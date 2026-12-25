@@ -2,6 +2,7 @@
 #include "ImGuiExt.h"
 #include "DriverHelper.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
 #include "Callbacks.h"
 #include "../KWinSys/KWinSysPublic.h"
 #include "LoggerView.h"
@@ -11,6 +12,9 @@
 #include "SecurityHelper.h"
 #include <Psapi.h>
 #include <algorithm>
+#include <array>
+#include <future>
+#include "RenderPolicy.h"
 
 #pragma comment(lib, "psapi.lib")
 
@@ -23,6 +27,21 @@ static bool g_callbacksSymbolsResolved = false;
 static bool g_callbacksResolutionAttempted = false;
 static std::string g_callbacksStatus = "Not resolved";
 static CALLBACK_QUERY g_callbackQuery = {};
+static bool g_integrityScanned = false;
+
+static std::vector<Callbacks::IntegrityEntry> g_integrityEntries;
+namespace {
+ struct CallbackSnapshot {
+  std::array<MODULE_INFO,200> Rows{};
+  std::vector<Callbacks::IntegrityEntry> Integrity;
+  CALLBACK_QUERY Query{};
+  std::string Status;
+  bool Resolved=false;
+ };
+ std::future<TargetResult<CallbackSnapshot>> g_callbackFuture;
+ TargetToken g_callbackLaunchTarget;
+ bool g_callbackRequested=false;
+}
 
 namespace {
 	std::wstring NormalizeKernelImagePath(const std::wstring& path) {
@@ -46,7 +65,7 @@ namespace {
 		::GetCurrentDirectoryW(MAX_PATH, cacheDir);
 		std::wstring symbolCacheDir = std::wstring(cacheDir) + L"\\Symbols";
 
-		if (useRemote && RemoteClient::IsConnected()) {
+		if (useRemote) {
 			// Get kernel base info from the remote server
 			KernelBaseInfoNet kbInfo{};
 			if (!RemoteClient::GetKernelBase(kbInfo) || kbInfo.KernelBase == 0) {
@@ -149,9 +168,7 @@ namespace {
 	}
 }
 
-void Callbacks::Refresh() {
-	get_callback_flag = true;
-}
+void Callbacks::Refresh() { get_callback_flag=false; g_callbackRequested=true; PollAsyncResults(); }
 
 void clearSelectionsExcept(int selectionID) {
 	for (size_t i = 0; i < 9; i++)
@@ -293,37 +310,8 @@ void RenderTableShortWrapper(const char* table_name, int table_type) {
 
 void Callbacks::RenderCallbackTables()
 {
-	if (get_callback_flag)
-	{
-		if (RemoteClient::IsConnected()) {
-			if (!g_callbacksResolutionAttempted || !g_callbacksSymbolsResolved) {
-				g_callbacksResolutionAttempted = true;
-				g_callbacksSymbolsResolved = ResolveCallbackQuery(g_callbackQuery, g_callbacksStatus, true);
-	LoggerView::AddLog(LoggerView::UserModeLog, "Callbacks (remote): %s", g_callbacksStatus.c_str());
-			}
-
-			MODULE_INFO* callbacks_temp = g_callbacksSymbolsResolved ? RemoteClient::GetCallbacks(g_callbackQuery) : nullptr;
-			for (size_t i = 0; i < 200; i++)
-				obcallbacks_info[i] = callbacks_temp ? callbacks_temp[i] : MODULE_INFO{};
-		}
-		else if (!DriverHelper::IsDriverLoaded()) {
-	LoggerView::AddLog(LoggerView::UserModeLog, "Kernel driver not loaded. Some functionality will not be available.");
-		}
-		else {
-			if (!g_callbacksResolutionAttempted || !g_callbacksSymbolsResolved) {
-				g_callbacksResolutionAttempted = true;
-				g_callbacksSymbolsResolved = ResolveCallbackQuery(g_callbackQuery, g_callbacksStatus);
-	LoggerView::AddLog(LoggerView::UserModeLog, "Callbacks: %s", g_callbacksStatus.c_str());
-			}
-
-			MODULE_INFO* callbacks_temp = g_callbacksSymbolsResolved ? DriverHelper::GetCallbacks(g_callbackQuery) : nullptr;
-			for (size_t i = 0; i < 200; i++)
-			{
-				obcallbacks_info[i] = callbacks_temp ? callbacks_temp[i] : MODULE_INFO{};
-			}
-		}
-		get_callback_flag = false;
-	}
+	PollAsyncResults();
+	if(get_callback_flag) { get_callback_flag=false; g_callbackRequested=true; PollAsyncResults(); }
 
 	ImGui::Text("Callbacks");
 	ImGui::SameLine();
@@ -387,8 +375,8 @@ void Callbacks::RenderCallbackTables()
 				ImGui::TreePop();
 			}
 		}
-		ImGui::EndChild();
 	}
+	ImGui::EndChild();
 }
 
 /* =============== Callback Integrity Analysis =============== */
@@ -409,7 +397,7 @@ namespace {
 	}
 }
 
-static std::vector<Callbacks::IntegrityEntry> g_integrityEntries;
+
 
 bool Callbacks::IsKnownEdrDriver(const std::string& name) {
 	static const char* edrDrivers[] = {
@@ -445,57 +433,57 @@ bool Callbacks::IsKnownEdrDriver(const std::string& name) {
 	return false;
 }
 
-void Callbacks::ScanIntegrity() {
-	g_integrityEntries.clear();
-
-	if (RemoteClient::IsConnected()) {
-		auto callbacks = RemoteClient::GetCallbacks(g_callbackQuery);
-		for (int i = 0; i < 200 && callbacks[i].addr != 0; i++) {
-			IntegrityEntry entry;
-			entry.DriverName = callbacks[i].name;
-			entry.Address = callbacks[i].addr;
-			entry.CallbackType = callbacks[i].type;
-			entry.IsKnownEdr = IsKnownEdrDriver(entry.DriverName);
-			if (entry.IsKnownEdr)
-				entry.Details = "Known EDR/AV driver";
-			else if (entry.DriverName.empty() || entry.DriverName == "(unknown)")
-				entry.IsSuspicious = true, entry.Details = "Unknown driver - possible callback injection";
-			g_integrityEntries.push_back(std::move(entry));
-		}
-		return;
-	}
-
-	auto* callbacks = DriverHelper::GetCallbacks(g_callbackQuery);
-	if (!callbacks) return;
-
-	for (int i = 0; i < 200 && callbacks[i].addr != 0; i++) {
-		IntegrityEntry entry;
-		entry.DriverName = callbacks[i].name;
-		entry.Address = callbacks[i].addr;
-		entry.CallbackType = callbacks[i].type;
-		entry.IsKnownEdr = IsKnownEdrDriver(entry.DriverName);
-
-		if (entry.IsKnownEdr)
-			entry.Details = "Known EDR/AV driver";
-		else if (entry.DriverName.empty() || entry.DriverName[0] == '\0')
-			entry.IsSuspicious = true, entry.Details = "Unresolved owner - possible rootkit";
-		else
-			entry.Details = "Third-party driver";
-
-		g_integrityEntries.push_back(std::move(entry));
-	}
-
-	LoggerView::AddLog(LoggerView::UserModeLog, "Callback integrity check: %zu callbacks, %zu known EDR",
-		g_integrityEntries.size(),
-		std::count_if(g_integrityEntries.begin(), g_integrityEntries.end(), [](auto& e) { return e.IsKnownEdr; }));
+void Callbacks::ScanIntegrity() { Refresh(); }
+void Callbacks::PollAsyncResults() {
+ if(g_callbackFuture.valid() && g_callbackFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try {
+   auto result=g_callbackFuture.get();
+   if(result.Target.IsCurrent()) {
+    g_callbacksStatus=result.Value.Status; g_callbacksResolutionAttempted=true;
+    g_callbacksSymbolsResolved=result.Value.Resolved; g_callbackQuery=result.Value.Query;
+    g_integrityScanned=true;
+    if(result.CanPublish()) { std::copy(result.Value.Rows.begin(),result.Value.Rows.end(),std::begin(obcallbacks_info)); g_integrityEntries=std::move(result.Value.Integrity); }
+   }
+  } catch(const std::exception& error) { if(g_callbackLaunchTarget.IsCurrent()) { g_callbacksStatus=error.what(); g_integrityScanned=true; } LoggerView::AddLog(LoggerView::UserModeLog,"Callback refresh failed: %s",error.what()); }
+ }
+ if(g_callbackFuture.valid() || !g_callbackRequested) return;
+ g_callbackRequested=false;
+ auto target=TargetToken::Capture(); g_callbackLaunchTarget=target; auto query=g_callbackQuery; auto resolved=g_callbacksSymbolsResolved; auto status=g_callbacksStatus;
+ g_callbacksStatus="Refreshing callbacks...";
+ g_callbackFuture=std::async(std::launch::async,[target,query,resolved,status] {
+  TargetResult<CallbackSnapshot> result{target}; auto& value=result.Value;
+  value.Query=query; value.Resolved=resolved; value.Status=status;
+  if(!target.IsCurrent()) return result;
+  if(!value.Resolved) value.Resolved=ResolveCallbackQuery(value.Query,value.Status,target.Remote);
+  if(!value.Resolved || !target.IsCurrent()) { WakeUi(); return result; }
+  bool ok=false;
+  if(target.Remote) {
+   auto rows=RemoteClient::GetCallbacks(value.Query);
+   ok=rows && RemoteClient::LastRequestSucceeded();
+   if(ok) std::copy(rows,rows+200,value.Rows.begin());
+  } else {
+   auto rows=DriverHelper::GetCallbackSnapshot(value.Query,&ok);
+   if(ok) std::copy(rows.begin(),rows.end(),value.Rows.begin());
+  }
+  if(!ok) { value.Status="Callback query failed; cached data retained. Use Refresh to retry."; WakeUi(); return result; }
+  if(value.Status.find("Callback query failed")==0) value.Status="Symbols resolved; callbacks refreshed";
+  for(const auto& row:value.Rows) {
+   if(!row.addr) break;
+   IntegrityEntry entry; entry.DriverName=row.name; entry.Address=row.addr; entry.CallbackType=row.type;
+   entry.IsKnownEdr=IsKnownEdrDriver(entry.DriverName);
+   if(entry.IsKnownEdr) entry.Details="Known EDR/AV driver";
+   else if(entry.DriverName.empty() || entry.DriverName=="(unknown)") { entry.IsSuspicious=true; entry.Details=target.Remote?"Unknown driver - possible callback injection":"Unresolved owner - possible rootkit"; }
+   else if(!target.Remote) entry.Details="Third-party driver";
+   value.Integrity.push_back(std::move(entry));
+  }
+  result.Succeeded=true; WakeUi(); return result;
+ });
 }
+void Callbacks::Shutdown() { g_callbackRequested=false; if(g_callbackFuture.valid()) { g_callbackFuture.wait(); g_callbackFuture={}; } }
 
 void Callbacks::RenderIntegrityTable() {
-	static bool scanned = false;
-	if (!scanned) {
-		ScanIntegrity();
-		scanned = true;
-	}
+	PollAsyncResults();
+	if(!g_integrityScanned && !g_callbackFuture.valid() && !g_callbackRequested) Refresh();
 
 	int edrCount = 0, suspCount = 0;
 	for (auto& e : g_integrityEntries) {
@@ -509,7 +497,7 @@ void Callbacks::RenderIntegrityTable() {
 			ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "Suspicious callbacks detected - possible injection or rootkit!");
 	}
 
-	if (ImGui::BeginTable("cbIntegrityTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Sortable)) {
+	if (ImGui::BeginTable("cbIntegrityTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Sortable)) {
 		ImGui::TableSetupScrollFreeze(1, 1);
 		ImGui::TableSetupColumn("Driver");
 		ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 140.0f);
@@ -534,3 +522,12 @@ void Callbacks::RenderIntegrityTable() {
 	}
 }
 
+
+void Callbacks::ResetForTargetChange() {
+	g_callbackRequested=false;
+	for (auto& selection : selections) selection.clear();
+	memset(obcallbacks_info, 0, sizeof(obcallbacks_info));
+	g_integrityEntries.clear(); g_callbacksSymbolsResolved = g_callbacksResolutionAttempted = false;
+	g_integrityScanned = false;
+	g_callbacksStatus = "Not resolved"; g_callbackQuery = {}; get_callback_flag = true;
+}

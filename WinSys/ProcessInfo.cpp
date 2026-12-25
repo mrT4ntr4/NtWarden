@@ -14,7 +14,7 @@ const std::wstring& WinSys::ProcessInfo::GetUserName() const {
 	if (!_userName.empty())
 		return _userName;
 
-	if (UserSid) {
+	if (::IsValidSid((PSID)UserSid)) {
 		WCHAR name[64], domain[64];
 		DWORD lname = _countof(name), ldomain = _countof(domain);
 		SID_NAME_USE use;

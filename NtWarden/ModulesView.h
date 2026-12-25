@@ -2,6 +2,7 @@
 #include "DriverHelper.h"
 #include "ViewBase.h"
 #include <future>
+#include "TargetToken.h"
 
 struct ImGuiTableSortSpecsColumn;
 class TabManager;
@@ -12,10 +13,11 @@ public:
 	void BuildWindow();
 	void BuildToolBar();
 	void RefreshNow();
+	void ResetForTargetChange();
 
 	void BuildTable();
 
-	std::wstring GetCompanyName(std::wstring path);
+	static std::wstring GetCompanyName(std::wstring path);
 
 	void RefreshModules();
 
@@ -36,6 +38,7 @@ private:
 		bool Filtered{ false };
 
 		// BYOVD enrichment
+		std::wstring Company;
 		std::string Hash;
 		bool IsKnownVulnerable{ false };
 		bool HashMatch{ false };
@@ -45,6 +48,8 @@ private:
 		std::string LolDriverId;
 	};
 
+	std::shared_ptr<std::unordered_map<std::wstring,std::wstring>> _companyCache=std::make_shared<std::unordered_map<std::wstring,std::wstring>>();
+	std::future<TargetResult<std::vector<std::shared_ptr<ModuleRow>>>> _refreshFuture;
 	std::vector<std::shared_ptr<ModuleRow>> _modules;
 	std::shared_ptr<ModuleRow> _selectedModule;
 
@@ -59,6 +64,8 @@ private:
 		std::string Category;
 		std::string LolDriverId;
 	};
+	std::future<void> _dbRefresh;
+	TargetToken _byovdTarget;
 	std::future<std::vector<ByovdResult>> _byovdFuture;
 	bool _byovdScanning{ false };
 	bool _byovdScanned{ false };

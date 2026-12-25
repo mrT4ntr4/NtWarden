@@ -196,47 +196,35 @@ static ULONG64 FindCmCallbackListHead() {
 	return 0;
 }
 
-static NTSTATUS GetModuleNameFromCallbackAddr(ULONG64 moduleAddr, PCHAR moduleName) {
-	NTSTATUS status;
+/* Resolve names once per request; raw callback addresses remain useful if lookup fails. */
+static void ResolveCallbackModuleNames(MODULE_INFO* entries, ULONG count) {
 	ULONG modulesSize = 0;
 	PAUX_MODULE_EXTENDED_INFO modules;
-	ULONG numberOfModules;
-
-	status = AuxKlibInitialize();
-	if (!NT_SUCCESS(status))
-		return status;
-
-	status = AuxKlibQueryModuleInformation(&modulesSize, sizeof(AUX_MODULE_EXTENDED_INFO), NULL);
-	if (!NT_SUCCESS(status) || modulesSize == 0)
-		return status;
-
-	numberOfModules = modulesSize / sizeof(AUX_MODULE_EXTENDED_INFO);
-	modules = (AUX_MODULE_EXTENDED_INFO*)ExAllocatePoolWithTag(PagedPool, modulesSize, DRIVER_TAG);
+	if (!count || !NT_SUCCESS(AuxKlibInitialize()) ||
+		!NT_SUCCESS(AuxKlibQueryModuleInformation(&modulesSize, sizeof(*modules), NULL)) || !modulesSize)
+		return;
+	modules = (PAUX_MODULE_EXTENDED_INFO)ExAllocatePoolWithTag(PagedPool, modulesSize, DRIVER_TAG);
 	if (!modules)
-		return STATUS_INSUFFICIENT_RESOURCES;
-
-	RtlZeroMemory(modules, modulesSize);
-	status = AuxKlibQueryModuleInformation(&modulesSize, sizeof(AUX_MODULE_EXTENDED_INFO), modules);
-	if (NT_SUCCESS(status)) {
-		for (ULONG i = 0; i < numberOfModules; i++) {
-			if (moduleAddr > (ULONG64)modules[i].BasicInfo.ImageBase &&
-				moduleAddr < ((ULONG64)modules[i].BasicInfo.ImageBase + modules[i].ImageSize)) {
-				strcpy_s(moduleName, 150, (CHAR*)modules[i].FullPathName);
-				break;
+		return;
+	if (NT_SUCCESS(AuxKlibQueryModuleInformation(&modulesSize, sizeof(*modules), modules))) {
+		for (ULONG i = 0; i < count; i++) {
+			for (ULONG m = 0; m < modulesSize / sizeof(*modules); m++) {
+				ULONG64 base = (ULONG64)modules[m].BasicInfo.ImageBase;
+				if (entries[i].addr >= base && entries[i].addr - base < modules[m].ImageSize) {
+					strncpy_s(entries[i].name, sizeof(entries[i].name),
+						(CHAR*)modules[m].FullPathName, _TRUNCATE);
+					break;
+				}
 			}
 		}
 	}
-
 	ExFreePoolWithTag(modules, DRIVER_TAG);
-	return status;
 }
 
-static NTSTATUS EnumObCallbacksTyped(PVOID* callbackListHead, MODULE_INFO** outInfo, int preType, int postType) {
+static NTSTATUS EnumObCallbacksTyped(PVOID* callbackListHead, MODULE_INFO** outInfo, int preType, int postType, MODULE_INFO* outStart, ULONG maxEntries) {
 	NTSTATUS status = STATUS_SUCCESS;
 	PLIST_ENTRY entry;
 	PKERNEL_LAYOUT layout = WinSysGetKernelLayout();
-	MODULE_INFO* outStart = *outInfo;
-	const ULONG maxEntries = 200;
 	ULONG walked = 0;
 	ULONG emitted = 0;
 	ULONG skippedInvalidLink = 0;
@@ -291,17 +279,6 @@ static NTSTATUS EnumObCallbacksTyped(PVOID* callbackListHead, MODULE_INFO** outI
 			if (TryReadPointer64((ULONG64)((ULONG_PTR)entry + layout->ObCallbackEntryPreOperationOffset), &preOpCallback) &&
 				IsReadablePtr((PVOID)preOpCallback)) {
 				CHAR name[150] = { 0 };
-				status = GetModuleNameFromCallbackAddr(preOpCallback, name);
-				if (!NT_SUCCESS(status)) {
-					skippedPreModule++;
-					if (walked <= 8) {
-						KdPrint((DRIVER_PREFIX "EnumObCallbacksTyped: pre[%lu]=0x%llx module lookup failed 0x%X\n",
-							walked - 1,
-							preOpCallback,
-							status));
-					}
-					continue;
-				}
 				if (!HasOutputCapacity(*outInfo, outStart, maxEntries))
 					return STATUS_SUCCESS;
 				(*outInfo)->addr = preOpCallback;
@@ -329,17 +306,6 @@ static NTSTATUS EnumObCallbacksTyped(PVOID* callbackListHead, MODULE_INFO** outI
 			if (TryReadPointer64((ULONG64)((ULONG_PTR)entry + layout->ObCallbackEntryPostOperationOffset), &preOpCallback) &&
 				IsReadablePtr((PVOID)preOpCallback)) {
 				CHAR name[150] = { 0 };
-				status = GetModuleNameFromCallbackAddr(preOpCallback, name);
-				if (!NT_SUCCESS(status)) {
-					skippedPostModule++;
-					if (walked <= 8) {
-						KdPrint((DRIVER_PREFIX "EnumObCallbacksTyped: post[%lu]=0x%llx module lookup failed 0x%X\n",
-							walked - 1,
-							preOpCallback,
-							status));
-					}
-					continue;
-				}
 				if (!HasOutputCapacity(*outInfo, outStart, maxEntries))
 					return STATUS_SUCCESS;
 				(*outInfo)->addr = preOpCallback;
@@ -382,11 +348,9 @@ static NTSTATUS EnumObCallbacksTyped(PVOID* callbackListHead, MODULE_INFO** outI
 	return status;
 }
 
-static NTSTATUS EnumCallbackArray(ULONG64 callbackArrayAddr, MODULE_INFO** outInfo, int type) {
+static NTSTATUS EnumCallbackArray(ULONG64 callbackArrayAddr, MODULE_INFO** outInfo, int type, MODULE_INFO* outStart, ULONG maxEntries) {
 	NTSTATUS status = STATUS_SUCCESS;
 	ULONG64 i;
-	MODULE_INFO* outStart = *outInfo;
-	const ULONG maxEntries = 200;
 
 	if (!callbackArrayAddr || !IsReadablePtr((PVOID)callbackArrayAddr))
 		return STATUS_SUCCESS;
@@ -416,9 +380,6 @@ static NTSTATUS EnumCallbackArray(ULONG64 callbackArrayAddr, MODULE_INFO** outIn
 
 		{
 			CHAR name[150] = { 0 };
-			status = GetModuleNameFromCallbackAddr(callbackFuncAddr, name);
-			if (!NT_SUCCESS(status))
-				continue;
 			if (!HasOutputCapacity(*outInfo, outStart, maxEntries))
 				return STATUS_SUCCESS;
 			(*outInfo)->addr = callbackFuncAddr;
@@ -430,11 +391,9 @@ static NTSTATUS EnumCallbackArray(ULONG64 callbackArrayAddr, MODULE_INFO** outIn
 	return status;
 }
 
-static NTSTATUS ReadCallbackList(PVOID* callbackListHead, MODULE_INFO** outInfo, int type) {
+static NTSTATUS ReadCallbackList(PVOID* callbackListHead, MODULE_INFO** outInfo, int type, MODULE_INFO* outStart, ULONG maxEntries) {
 	NTSTATUS status = STATUS_SUCCESS;
 	PLIST_ENTRY entry;
-	MODULE_INFO* outStart = *outInfo;
-	const ULONG maxEntries = 200;
 
 	if (!callbackListHead || !IsReadablePtr(callbackListHead) || !IsReadablePtr(*callbackListHead))
 		return STATUS_INVALID_ADDRESS;
@@ -447,9 +406,6 @@ static NTSTATUS ReadCallbackList(PVOID* callbackListHead, MODULE_INFO** outInfo,
 			if (!IsReadablePtr(entry) || !IsReadablePtr(entry->Flink))
 				break;
 			if (!TryReadPointer64((ULONG64)((ULONG_PTR)entry + 0x028), &callbackAddr) || !IsReadablePtr((PVOID)callbackAddr))
-				continue;
-			status = GetModuleNameFromCallbackAddr(callbackAddr, name);
-			if (!NT_SUCCESS(status))
 				continue;
 			if (!HasOutputCapacity(*outInfo, outStart, maxEntries))
 				return STATUS_SUCCESS;
@@ -475,7 +431,8 @@ NTSTATUS WinSysHandleListCallbacks(PIRP Irp, PIO_STACK_LOCATION stack) {
 	ULONG64 threadCallbackArray;
 	ULONG64 imageCallbackArray;
 	PKERNEL_LAYOUT layout;
-	CALLBACK_QUERY* query;
+	CALLBACK_QUERY queryValue;
+	CALLBACK_QUERY* query = &queryValue;
 	ULONG objectTypeCallbackListOffset;
 	ULONG_PTR bytesWritten;
 
@@ -484,7 +441,7 @@ NTSTATUS WinSysHandleListCallbacks(PIRP Irp, PIO_STACK_LOCATION stack) {
 	if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(MODULE_INFO) * 200)
 		return CompleteRequest(Irp, STATUS_BUFFER_TOO_SMALL, 0);
 
-	query = (CALLBACK_QUERY*)Irp->AssociatedIrp.SystemBuffer;
+	queryValue = *(CALLBACK_QUERY*)Irp->AssociatedIrp.SystemBuffer;
 	outBuffer = (MODULE_INFO*)Irp->AssociatedIrp.SystemBuffer;
 	outStart = outBuffer;
 	RtlZeroMemory(outBuffer, sizeof(MODULE_INFO) * 200);
@@ -535,27 +492,28 @@ NTSTATUS WinSysHandleListCallbacks(PIRP Irp, PIO_STACK_LOCATION stack) {
 	}
 
 	if (processCallbackArray)
-		EnumCallbackArray(processCallbackArray, &outBuffer, 1);
+		EnumCallbackArray(processCallbackArray, &outBuffer, 1, outStart, 200);
 	if (threadCallbackArray)
-		EnumCallbackArray(threadCallbackArray, &outBuffer, 2);
+		EnumCallbackArray(threadCallbackArray, &outBuffer, 2, outStart, 200);
 	if (imageCallbackArray)
-		EnumCallbackArray(imageCallbackArray, &outBuffer, 3);
+		EnumCallbackArray(imageCallbackArray, &outBuffer, 3, outStart, 200);
 	if (regCallbackListHead)
-		ReadCallbackList(regCallbackListHead, &outBuffer, 4);
+		ReadCallbackList(regCallbackListHead, &outBuffer, 4, outStart, 200);
 
 	if (objectTypeCallbackListOffset != 0 && objectTypeCallbackListOffset != (ULONG)-1) {
 		callbackListHead = (PVOID*)((PUCHAR)*PsProcessType + objectTypeCallbackListOffset);
 		if (callbackListHead)
-			EnumObCallbacksTyped(callbackListHead, &outBuffer, 5, 6);
+			EnumObCallbacksTyped(callbackListHead, &outBuffer, 5, 6, outStart, 200);
 
 		threadCallbackListHead = (PVOID*)((PUCHAR)*PsThreadType + objectTypeCallbackListOffset);
 		if (threadCallbackListHead)
-			EnumObCallbacksTyped(threadCallbackListHead, &outBuffer, 7, 8);
+			EnumObCallbacksTyped(threadCallbackListHead, &outBuffer, 7, 8, outStart, 200);
 	}
 	else {
 		KdPrint((DRIVER_PREFIX "Callbacks: OBJECT_TYPE.CallbackList offset unavailable; skipping OB callback enumeration\n"));
 	}
 
+	ResolveCallbackModuleNames(outStart, (ULONG)(outBuffer - outStart));
 	bytesWritten = (ULONG_PTR)((PUCHAR)outBuffer - (PUCHAR)outStart);
 	if (bytesWritten == 0)
 		bytesWritten = sizeof(MODULE_INFO);

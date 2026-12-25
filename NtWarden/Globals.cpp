@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "Globals.h"
+#include "RemoteClient.h"
 #include <assert.h>
 
 Globals::Globals(HWND hwnd) : _hwnd(hwnd) {
@@ -30,7 +31,7 @@ Settings& Globals::GetSettings() {
 }
 
 bool Globals::IsRemoteMode() const {
-	return _remoteMode;
+	return RemoteClient::IsRemoteMode();
 }
 
 void Globals::SetRemoteMode(bool remote) {

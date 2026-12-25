@@ -331,25 +331,25 @@ namespace LolDriversDb {
 		return s_state;
 	}
 
-	const std::string& GetLastError() {
+	std::string GetLastError() {
 		std::lock_guard<std::mutex> lk(s_mutex);
 		return s_lastError;
 	}
 
-	const VulnDriverInfo* LookupByHash(const std::string& sha256) {
+	std::optional<VulnDriverInfo> LookupByHash(const std::string& sha256) {
 		std::lock_guard<std::mutex> lk(s_mutex);
 		auto it = s_hashMap.find(ToLower(sha256));
 		if (it != s_hashMap.end())
-			return &it->second;
-		return nullptr;
+			return it->second;
+		return std::nullopt;
 	}
 
-	const VulnDriverInfo* LookupByName(const std::string& driverName) {
+	std::optional<VulnDriverInfo> LookupByName(const std::string& driverName) {
 		std::lock_guard<std::mutex> lk(s_mutex);
 		auto it = s_nameMap.find(ToLower(driverName));
 		if (it != s_nameMap.end() && !it->second.empty())
-			return it->second[0]; // Return first match
-		return nullptr;
+			return *it->second[0]; // Copy under the database lock
+		return std::nullopt;
 	}
 
 	size_t GetEntryCount() {

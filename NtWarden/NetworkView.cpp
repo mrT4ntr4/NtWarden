@@ -3,6 +3,8 @@
 #include "NetworkView.h"
 #include "LoggerView.h"
 #include "RemoteClient.h"
+#include "ViewResult.h"
+#include "RenderPolicy.h"
 
 using namespace ImGui;
 
@@ -27,7 +29,7 @@ namespace {
 }
 
 NetworkView::NetworkView() : ViewBase(2000) {
-	_tracker.SetTrackingFlags(_trackingFlags);
+
 }
 
 void NetworkView::RefreshNow() {
@@ -36,6 +38,7 @@ void NetworkView::RefreshNow() {
 }
 
 void NetworkView::BuildWindow() {
+	PollAsyncResults();
 	BuildToolBar();
 	BuildConnectionsTable();
 }
@@ -69,7 +72,7 @@ void NetworkView::BuildToolBar() {
 	SameLine(0, 12);
 	DrawUpdateIntervalToolbar("##NetworkUpdateInterval", false);
 
-	_tracker.SetTrackingFlags(_trackingFlags);
+
 }
 
 namespace {
@@ -83,51 +86,42 @@ namespace {
 }
 
 void NetworkView::RefreshConnections() {
-	if (RemoteClient::IsConnected()) {
+	PollAsyncResults();
+	if (RemoteClient::IsRemoteMode()) {
 		// Launch async fetch if not already pending
-		if (!_remoteFetchPending) {
-			_remoteFuture = std::async(std::launch::async, []() {
-				return RemoteClient::GetConnections();
+		if (!_remoteFetchPending && !_localFuture.valid()) {
+			auto target = TargetToken::Capture();
+			_remoteFuture = std::async(std::launch::async, [target]() {
+				TargetResult<std::vector<ConnectionNet>> result{ target };
+				if (!target.IsCurrent()) return result;
+				result.Value = RemoteClient::GetConnections();
+				result.Succeeded = RemoteClient::LastRequestSucceeded();
+				return result;
 			});
 			_remoteFetchPending = true;
 		}
-		// Check if async result is ready (non-blocking)
-		if (_remoteFetchPending && _remoteFuture.valid() &&
-			_remoteFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-			auto netConns = _remoteFuture.get();
-			_remoteFetchPending = false;
-			_remoteConnections.clear();
-			_remoteConnections.reserve(netConns.size());
-			_processNames.clear();
-			for (auto& nc : netConns) {
-				auto c = std::make_shared<WinSys::Connection>();
-				c->State = (MIB_TCP_STATE)nc.State;
-				c->Pid = nc.Pid;
-				c->Type = (WinSys::ConnectionType)nc.Type;
-				c->LocalPort = nc.LocalPort;
-				c->RemotePort = nc.RemotePort;
-				memcpy(c->ucLocalAddress, nc.LocalAddress, 16);
-				memcpy(c->ucRemoteAddress, nc.RemoteAddress, 16);
-				c->ModuleName = Utf8ToWideNet(nc.ModuleName);
-				_remoteConnections.push_back(c);
-			}
-			LoggerView::AddLog(LoggerView::UserModeLog, "Remote EnumConnections returned with %d items!", (int)netConns.size());
-		}
+
 		return;
 	}
 
-	if (_resolveProcesses) {
-		_pm.EnumProcesses();
-		_processNames.clear();
-		for (const auto& process : _pm.GetProcesses())
-			_processNames.insert({ process->Id, process->GetImageName() });
-	}
-	else {
-		_processNames.clear();
-	}
-
-	auto count = _tracker.EnumConnections();
-	LoggerView::AddLog(LoggerView::UserModeLog, "EnumConnections returned with %d items!", count);
+	if (_remoteFetchPending || _localFuture.valid()) return;
+	auto target=TargetToken::Capture(); auto worker=_worker;
+	auto flags=_trackingFlags; auto resolve=_resolveProcesses;
+	_localFuture=std::async(std::launch::async,[target,worker,flags,resolve] {
+		TargetResult<LocalSnapshot> result{target};
+		if (!target.IsCurrent()) return result;
+		worker->Tracker.SetTrackingFlags(flags);
+		result.Succeeded=worker->Tracker.EnumConnections()>=0;
+		if (result.Succeeded) {
+			for (const auto& connection:worker->Tracker.GetConnections()) result.Value.Connections.push_back(std::make_shared<WinSys::Connection>(*connection));
+			if (resolve) {
+				if(!worker->Processes) worker->Processes=std::make_unique<WinSys::ProcessManager>();
+				worker->Processes->EnumProcesses();
+				for (const auto& process:worker->Processes->GetProcesses()) result.Value.Names.emplace(process->Id,process->GetImageName());
+			}
+		}
+		WakeUi(); return result;
+	});
 }
 
 void NetworkView::BuildConnectionsTable() {
@@ -139,7 +133,7 @@ void NetworkView::BuildConnectionsTable() {
 	auto filter = GetFilterTextLower();
 	if (BeginTable("netTable", 7, ImGuiTableFlags_Sortable |
 		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
-		ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_RowBg | ImGuiTableFlags_Hideable | ImGuiTableFlags_NoSavedSettings)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("Process", ImGuiTableColumnFlags_DefaultSort);
@@ -157,7 +151,7 @@ void NetworkView::BuildConnectionsTable() {
 			specs->SpecsDirty = false;
 		}
 
-		const auto& connections = RemoteClient::IsConnected() ? _remoteConnections : _tracker.GetConnections();
+		const auto& connections = RemoteClient::IsRemoteMode() ? _remoteConnections : _localConnections;
 		std::vector<int> visibleRows;
 		visibleRows.reserve(connections.size());
 		for (int i = 0; i < static_cast<int>(connections.size()); i++) {
@@ -283,3 +277,39 @@ std::wstring NetworkView::FormatEndpoint(const WinSys::Connection& conn, bool lo
 uint16_t NetworkView::FormatPort(DWORD port) {
 	return static_cast<uint16_t>(((port & 0xff) << 8) | ((port >> 8) & 0xff));
 }
+
+void NetworkView::PollAsyncResults() {
+	if (_localFuture.valid() && _localFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+		try {
+			auto result=_localFuture.get();
+			if (result.CanPublish()) { _localConnections=std::move(result.Value.Connections); _processNames=std::move(result.Value.Names); MarkUpdated(); }
+		} catch (const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog,"Connection refresh failed: %s",error.what()); }
+	}
+
+		// Check if async result is ready (non-blocking)
+		if (_remoteFetchPending && _remoteFuture.valid() &&
+			_remoteFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+			auto result = ConsumeViewResult(_remoteFuture,"NetworkView");
+			_remoteFetchPending = false;
+			if (!result.CanPublish()) return;
+			auto& netConns = result.Value;
+			_remoteConnections.clear();
+			_remoteConnections.reserve(netConns.size());
+			_processNames.clear();
+			for (auto& nc : netConns) {
+				auto c = std::make_shared<WinSys::Connection>();
+				c->State = (MIB_TCP_STATE)nc.State;
+				c->Pid = nc.Pid;
+				c->Type = (WinSys::ConnectionType)nc.Type;
+				c->LocalPort = nc.LocalPort;
+				c->RemotePort = nc.RemotePort;
+				memcpy(c->ucLocalAddress, nc.LocalAddress, 16);
+				memcpy(c->ucRemoteAddress, nc.RemoteAddress, 16);
+				c->ModuleName = Utf8ToWideNet(nc.ModuleName);
+				_remoteConnections.push_back(c);
+			}
+			LoggerView::AddLog(LoggerView::UserModeLog, "Remote EnumConnections returned with %d items!", (int)netConns.size());
+		}
+}
+
+void NetworkView::ResetForTargetChange() { _worker=std::make_shared<QueryState>(); _localConnections.clear(); _remoteConnections.clear(); _processNames.clear(); }

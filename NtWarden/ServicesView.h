@@ -8,6 +8,7 @@
 #include "ViewBase.h"
 #include <d3d11_1.h>
 #include <future>
+#include "TargetToken.h"
 #include <unordered_map>
 #include "WinSysProtocol.h"
 
@@ -20,6 +21,8 @@ public:
 	ServicesView();
 	void BuildWindow();
 	void RefreshNow();
+	void ResetForTargetChange();
+	void PollAsyncResults();
 
 private:
 	void DoSort(int col, bool asc);
@@ -42,7 +45,8 @@ private:
 	WinSys::ServiceManager _sm;
 	//std::vector<WinSys::ServiceInfo> _services;
 	std::vector<std::shared_ptr<WinSys::ServiceInfo>> _services;
-	const ImGuiTableColumnSortSpecs* _specs = nullptr;
+	int _sortColumn = -1;
+	bool _sortAscending = true;
 	std::shared_ptr<WinSys::ServiceInfo> _selectedService;
 	bool _modalOpen : 1 = false, _killFailed : 1 = false;
 
@@ -52,7 +56,12 @@ private:
 	// Binary path cache (remote mode)
 	std::unordered_map<std::wstring, std::wstring> _remoteBinaryPaths;
 
+	struct LocalSnapshot {
+		std::vector<std::shared_ptr<WinSys::ServiceInfo>> Services;
+		std::unordered_map<std::wstring,std::wstring> Paths;
+	};
+	std::future<TargetResult<LocalSnapshot>> _localFuture;
 	// Async remote fetch
-	std::future<std::vector<ServiceInfoNet>> _remoteFuture;
+	std::future<TargetResult<std::vector<ServiceInfoNet>>> _remoteFuture;
 	bool _remoteFetchPending = false;
 };

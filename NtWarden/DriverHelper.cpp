@@ -1,22 +1,30 @@
 #include "pch.h"
 #include "DriverHelper.h"
+#include <mutex>
+#include <algorithm>
+#include <new>
+#include "DriverHelperCopy.h"
 #include "SecurityHelper.h"
 #include "..\KWinSys\KWinSysPublic.h"
 #include "LoggerView.h"
 
 
-static MODULE_INFO gg[200] = { {0} };
-static ULONG_PTR ss[500] = { {0} };
-static MODULE_INFO ee[200] = { {0} };
+static std::recursive_mutex g_DriverMutex;
+
+static thread_local MODULE_INFO gg[200] = { {0} };
+static thread_local ULONG_PTR ss[500] = { {0} };
+static thread_local MODULE_INFO ee[200] = { {0} };
 
 HANDLE DriverHelper::_hDevice;
 wchar_t DriverHelper::_lastErrorText[512] = L"";
 
 void DriverHelper::SetLastErrorText(const wchar_t* text) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	::wcsncpy_s(_lastErrorText, text ? text : L"", _TRUNCATE);
 }
 
 void DriverHelper::SetLastErrorFromWin32(const wchar_t* context, DWORD error) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	wchar_t systemMessage[320]{};
 	::FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
 		nullptr, error, 0, systemMessage, _countof(systemMessage), nullptr);
@@ -24,6 +32,7 @@ void DriverHelper::SetLastErrorFromWin32(const wchar_t* context, DWORD error) {
 }
 
 bool DriverHelper::LoadDriver(bool load) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	if (_hDevice) {
 		::CloseHandle(_hDevice);
 		_hDevice = nullptr;
@@ -73,6 +82,7 @@ bool DriverHelper::LoadDriver(bool load) {
 }
 
 bool DriverHelper::InstallDriver(bool justCopy) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	if (!SecurityHelper::IsRunningElevated()) {
 		SetLastErrorText(L"Administrative privileges are required to install the driver");
 		return false;
@@ -89,52 +99,8 @@ bool DriverHelper::InstallDriver(bool justCopy) {
 	WCHAR path[MAX_PATH];
 	::GetSystemDirectory(path, MAX_PATH);
 	::wcscat_s(path, L"\\Drivers\\KWinSys.sys");
-	wil::unique_hfile hFile(::CreateFile(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_SYSTEM, nullptr));
-	if (!hFile) {
-		if (::GetLastError() == ERROR_SHARING_VIOLATION)
-			SetLastErrorText(L"KWinSys.sys is locked. Stop the driver and close any app using it before reinstalling");
-		else
-		SetLastErrorFromWin32(L"CreateFile for KWinSys.sys failed");
-		return false;
-	}
-
-	DWORD bytes = 0;
-	bool copied = false;
-
-	WCHAR exePath[MAX_PATH]{};
-	if (::GetModuleFileNameW(nullptr, exePath, _countof(exePath))) {
-		WCHAR* slash = wcsrchr(exePath, L'\\');
-		if (slash) {
-			*slash = 0;
-			WCHAR sidecarPath[MAX_PATH]{};
-			::wcscpy_s(sidecarPath, exePath);
-			::wcscat_s(sidecarPath, L"\\KWinSys.sys");
-
-			wil::unique_hfile hSource(::CreateFile(sidecarPath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-			if (hSource) {
-				constexpr DWORD bufferSize = 1 << 16;
-				std::vector<BYTE> buffer(bufferSize);
-				for (;;) {
-					DWORD read = 0;
-					DWORD written = 0;
-					if (!::ReadFile(hSource.get(), buffer.data(), bufferSize, &read, nullptr)) {
-						SetLastErrorFromWin32(L"ReadFile for sidecar KWinSys.sys failed");
-						return false;
-					}
-					if (read == 0)
-						break;
-					if (!::WriteFile(hFile.get(), buffer.data(), read, &written, nullptr) || written != read) {
-						SetLastErrorFromWin32(L"WriteFile for KWinSys.sys failed");
-						return false;
-					}
-				}
-				copied = true;
-			}
-		}
-	}
-
-	if (!copied) {
-		SetLastErrorText(L"KWinSys.sys not found next to the executable");
+	if (!CopyDriverSidecar(path)) {
+		SetLastErrorFromWin32(L"Copy sidecar KWinSys.sys failed");
 		return false;
 	}
 
@@ -170,6 +136,7 @@ bool DriverHelper::InstallDriver(bool justCopy) {
 }
 
 bool DriverHelper::UpdateDriver() {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	CloseDevice();
 	if (IsDriverLoaded() && !LoadDriver(false))
 		return false;
@@ -184,29 +151,42 @@ bool DriverHelper::UpdateDriver() {
 }
 
 MODULE_INFO* DriverHelper::GetCallbacks(const CALLBACK_QUERY& query) {
-	if (!OpenDevice())
-		return gg;
-
-	DWORD bytes = 0;
-	::DeviceIoControl(_hDevice, IOCTL_WINSYS_LIST_CALLBACKS,
-		(LPVOID)&query, sizeof(query),
-		&gg, sizeof(MODULE_INFO) * 200, &bytes, nullptr);
-
+	// Preserve the existing fixed-array ABI for legacy callers.
+	auto rows=GetCallbackSnapshot(query);
+	ZeroMemory(gg,sizeof(gg)); std::copy(rows.begin(),rows.end(),std::begin(gg));
 	return gg;
 }
+std::vector<MODULE_INFO> DriverHelper::GetCallbackSnapshot(const CALLBACK_QUERY& query,bool* succeeded) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
+	if(succeeded) *succeeded=false;
+	if(!OpenDevice()) return {};
+	std::vector<MODULE_INFO> rows(200);
+	const DWORD capacity=sizeof(MODULE_INFO)*200;
+	DWORD bytes=0;
+	if(!::DeviceIoControl(_hDevice,IOCTL_WINSYS_LIST_CALLBACKS,(LPVOID)&query,sizeof(query),rows.data(),capacity,&bytes,nullptr)) return {};
+	// The native handler returns at least one zero sentinel for an empty list.
+	if(bytes<sizeof(MODULE_INFO) || bytes>capacity || bytes%sizeof(MODULE_INFO)) { ::SetLastError(ERROR_INVALID_DATA); return {}; }
+	rows.resize(bytes/sizeof(MODULE_INFO));
+	rows.erase(std::find_if(rows.begin(),rows.end(),[](const auto& row) { return row.addr==0; }),rows.end());
+	if(succeeded) *succeeded=true;
+	return rows;
+}
 
-ULONG_PTR* DriverHelper::GetSSDT() {
-	if (!OpenDevice())
-		return ss;
-
+ULONG_PTR* DriverHelper::GetSSDT(bool* succeeded) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
+	if (succeeded) *succeeded = false;
+	ZeroMemory(ss, sizeof(ss));
+	if (!OpenDevice()) return ss;
 	DWORD bytes = 0;
-
-	::DeviceIoControl(_hDevice, IOCTL_WINSYS_LIST_SSDT, nullptr, 0, &ss, sizeof(ULONG_PTR) * 500, &bytes, nullptr);
-
+	if (!::DeviceIoControl(_hDevice, IOCTL_WINSYS_LIST_SSDT, nullptr, 0, ss, sizeof(ss), &bytes, nullptr)
+		|| bytes != sizeof(ss)) { ZeroMemory(ss, sizeof(ss)); return ss; }
+	if (succeeded) *succeeded = true;
 	return ss;
 }
 
-std::vector<KERNEL_PROCESS_ENTRY> DriverHelper::GetProcessObjects() {
+std::vector<KERNEL_PROCESS_ENTRY> DriverHelper::GetProcessObjects(bool* succeeded) {
+	if (succeeded) *succeeded = false;
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	std::vector<KERNEL_PROCESS_ENTRY> result;
 	if (!OpenDevice())
 		return result;
@@ -219,19 +199,22 @@ std::vector<KERNEL_PROCESS_ENTRY> DriverHelper::GetProcessObjects() {
 		nullptr, 0, buffer.data(), bufferSize, &bytes, nullptr))
 		return result;
 
-	if (bytes < sizeof(ULONG))
+	if (bytes < sizeof(ULONG) || bytes > bufferSize)
 		return result;
 
 	ULONG count = *(ULONG*)buffer.data();
-	if (count > MAX_KERNEL_PROCESSES)
-		count = MAX_KERNEL_PROCESSES;
+	if (count > MAX_KERNEL_PROCESSES || count > (bytes - sizeof(ULONG)) / sizeof(KERNEL_PROCESS_ENTRY))
+		return result;
 
 	KERNEL_PROCESS_ENTRY* entries = (KERNEL_PROCESS_ENTRY*)(buffer.data() + sizeof(ULONG));
 	result.assign(entries, entries + count);
+	if (succeeded) *succeeded = true;
 	return result;
 }
 
-DriverHelper::CrossCheckResult DriverHelper::CrossCheckProcesses() {
+DriverHelper::CrossCheckResult DriverHelper::CrossCheckProcesses(bool* succeeded) {
+	if (succeeded) *succeeded = false;
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	CrossCheckResult result{};
 	if (!OpenDevice())
 		return result;
@@ -244,19 +227,22 @@ DriverHelper::CrossCheckResult DriverHelper::CrossCheckProcesses() {
 		nullptr, 0, buffer.data(), bufferSize, &bytes, nullptr))
 		return result;
 
-	if (bytes < sizeof(CROSS_CHECK_RESULT))
+	if (bytes < sizeof(CROSS_CHECK_RESULT) || bytes > bufferSize)
 		return result;
 
 	result.header = *(CROSS_CHECK_RESULT*)buffer.data();
-	if (result.header.TotalEntries > MAX_CROSS_CHECK_PROCESSES)
-		result.header.TotalEntries = MAX_CROSS_CHECK_PROCESSES;
+	if (result.header.TotalEntries > MAX_CROSS_CHECK_PROCESSES ||
+		result.header.TotalEntries > (bytes - sizeof(CROSS_CHECK_RESULT)) / sizeof(CROSS_CHECK_PROCESS_ENTRY))
+		return {};
 
 	CROSS_CHECK_PROCESS_ENTRY* entries = (CROSS_CHECK_PROCESS_ENTRY*)(buffer.data() + sizeof(CROSS_CHECK_RESULT));
 	result.entries.assign(entries, entries + result.header.TotalEntries);
+	if (succeeded) *succeeded = true;
 	return result;
 }
 
 bool DriverHelper::SendEprocessOffsets(const EPROCESS_OFFSETS& offsets) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	if (!OpenDevice())
 		return false;
 
@@ -270,6 +256,8 @@ bool DriverHelper::SendEprocessOffsets(const EPROCESS_OFFSETS& offsets) {
 }
 
 MODULE_INFO* DriverHelper::GetModules() {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
+	ZeroMemory(ee, sizeof(ee));
 	if (!OpenDevice())
 		return ee;
 
@@ -280,7 +268,37 @@ MODULE_INFO* DriverHelper::GetModules() {
 	return ee;
 }
 
+std::vector<KERNEL_MODULE_ENTRY> DriverHelper::GetModuleSnapshot(bool* succeeded) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
+	if (succeeded) *succeeded = false;
+	unsigned long count = 0;
+	// Release even on malformed create responses, page failures, or allocation exceptions.
+	auto release = wil::scope_exit([] { DriverHelper::ReleaseModuleSnapshot(); });
+	if (!CreateModuleSnapshot(count) || count > MAXDWORD / sizeof(KERNEL_MODULE_ENTRY))
+		return {};
+	try {
+		std::vector<KERNEL_MODULE_ENTRY> result(count);
+		for (unsigned long index = 0; index < count;) {
+			unsigned long requested = (count - index < 64) ? count - index : 64;
+			unsigned long returned = 0;
+			if (!QueryModulePage(index, requested, result.data() + index, returned) || returned != requested)
+				return {};
+			index += returned;
+		}
+		const bool released = ReleaseModuleSnapshot();
+		release.release();
+		if (!released)
+			return {};
+		if (succeeded) *succeeded = true;
+		return result;
+	}
+	catch (const std::bad_alloc&) {
+		return {};
+	}
+}
+
 bool DriverHelper::CreateModuleSnapshot(unsigned long& count) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	count = 0;
 	if (!OpenDevice())
 		return false;
@@ -291,26 +309,34 @@ bool DriverHelper::CreateModuleSnapshot(unsigned long& count) {
 		SetLastErrorFromWin32(L"Create module snapshot failed");
 		return false;
 	}
+	if (bytes != sizeof(info))
+		return false;
 	count = info.Count;
 	return true;
 }
 
 bool DriverHelper::QueryModulePage(unsigned long startIndex, unsigned long count, KERNEL_MODULE_ENTRY* entries, unsigned long& returnedCount) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	returnedCount = 0;
 	if (!OpenDevice())
 		return false;
 
+	if ((!entries && count) || count > MAXDWORD / sizeof(KERNEL_MODULE_ENTRY))
+		return false;
 	MODULE_PAGE_REQUEST request{ startIndex, count };
 	DWORD bytes = 0;
 	if (!::DeviceIoControl(_hDevice, IOCTL_WINSYS_QUERY_MODULE_PAGE, &request, sizeof(request), entries, sizeof(KERNEL_MODULE_ENTRY) * count, &bytes, nullptr)) {
 		SetLastErrorFromWin32(L"Query module page failed");
 		return false;
 	}
+	if (bytes > sizeof(KERNEL_MODULE_ENTRY) * count || bytes % sizeof(KERNEL_MODULE_ENTRY))
+		return false;
 	returnedCount = bytes / sizeof(KERNEL_MODULE_ENTRY);
 	return true;
 }
 
 bool DriverHelper::ReleaseModuleSnapshot() {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	if (!OpenDevice())
 		return false;
 
@@ -323,6 +349,7 @@ bool DriverHelper::ReleaseModuleSnapshot() {
 }
 
 bool DriverHelper::GetGdt(GDT_INFO& info) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	RtlZeroMemory(&info, sizeof(info));
 	if (!OpenDevice())
 		return false;
@@ -331,6 +358,7 @@ bool DriverHelper::GetGdt(GDT_INFO& info) {
 }
 
 bool DriverHelper::GetIdt(IDT_INFO& info) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	RtlZeroMemory(&info, sizeof(info));
 	if (!OpenDevice())
 		return false;
@@ -340,6 +368,7 @@ bool DriverHelper::GetIdt(IDT_INFO& info) {
 
 
 bool DriverHelper::GetIrpDispatch(const wchar_t* driverName, IRP_DISPATCH_RESULT& result) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	RtlZeroMemory(&result, sizeof(result));
 	if (!OpenDevice())
 		return false;
@@ -351,6 +380,7 @@ bool DriverHelper::GetIrpDispatch(const wchar_t* driverName, IRP_DISPATCH_RESULT
 }
 
 bool DriverHelper::QueryObjectProcs(std::vector<OBJECT_TYPE_PROC_ENTRY>& entries) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	entries.clear();
 	if (!OpenDevice())
 		return false;
@@ -371,6 +401,7 @@ bool DriverHelper::QueryObjectProcs(std::vector<OBJECT_TYPE_PROC_ENTRY>& entries
 }
 
 bool DriverHelper::EnumIoTimers(const IO_TIMER_QUERY& query, std::vector<IO_TIMER_ENTRY>& entries) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	entries.clear();
 	if (!OpenDevice())
 		return false;
@@ -391,6 +422,7 @@ bool DriverHelper::EnumIoTimers(const IO_TIMER_QUERY& query, std::vector<IO_TIME
 }
 
 bool DriverHelper::EnumWfpFilters(std::vector<WFP_FILTER_ENTRY>& entries) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	entries.clear();
 	if (!OpenDevice())
 		return false;
@@ -411,6 +443,7 @@ bool DriverHelper::EnumWfpFilters(std::vector<WFP_FILTER_ENTRY>& entries) {
 }
 
 bool DriverHelper::EnumWfpCallouts(std::vector<WFP_CALLOUT_ENTRY>& entries) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	entries.clear();
 	if (!OpenDevice())
 		return false;
@@ -431,6 +464,7 @@ bool DriverHelper::EnumWfpCallouts(std::vector<WFP_CALLOUT_ENTRY>& entries) {
 }
 
 bool DriverHelper::MemoryRead(const MEMORY_READ_REQUEST& request, MEMORY_READ_RESULT& result) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	RtlZeroMemory(&result, sizeof(result));
 	if (!OpenDevice())
 		return false;
@@ -444,6 +478,7 @@ bool DriverHelper::MemoryRead(const MEMORY_READ_REQUEST& request, MEMORY_READ_RE
 }
 
 bool DriverHelper::MemoryWrite(const MEMORY_WRITE_REQUEST& request, MEMORY_WRITE_RESULT& result) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	RtlZeroMemory(&result, sizeof(result));
 	if (!OpenDevice())
 		return false;
@@ -458,6 +493,7 @@ bool DriverHelper::MemoryWrite(const MEMORY_WRITE_REQUEST& request, MEMORY_WRITE
 
 
 bool DriverHelper::QueryKernelLogs(unsigned long startSequence, std::vector<KERNEL_LOG_ENTRY>& entries, unsigned long& nextSequence) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	entries.clear();
 	nextSequence = startSequence;
 	if (!OpenDevice())
@@ -489,6 +525,7 @@ bool DriverHelper::QueryKernelLogs(unsigned long startSequence, std::vector<KERN
 }
 
 bool DriverHelper::QueryInstrumentationCallbacks(std::vector<INSTRUMENTATION_CB_ENTRY>& entries) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	entries.clear();
 	if (!OpenDevice())
 		return false;
@@ -509,6 +546,7 @@ bool DriverHelper::QueryInstrumentationCallbacks(std::vector<INSTRUMENTATION_CB_
 }
 
 bool DriverHelper::SnapshotCallbacks(unsigned long& snapshotId, unsigned long& entryCount) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	snapshotId = 0; entryCount = 0;
 	if (!OpenDevice())
 		return false;
@@ -525,6 +563,7 @@ bool DriverHelper::SnapshotCallbacks(unsigned long& snapshotId, unsigned long& e
 }
 
 bool DriverHelper::DiffCallbacks(unsigned long snapshotId, std::vector<CALLBACK_DIFF_ENTRY>& entries) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	entries.clear();
 	if (!OpenDevice())
 		return false;
@@ -547,6 +586,7 @@ bool DriverHelper::DiffCallbacks(unsigned long snapshotId, std::vector<CALLBACK_
 }
 
 bool DriverHelper::EnumApcQueue(const APC_QUERY& query, std::vector<APC_ENTRY>& entries) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	entries.clear();
 	if (!OpenDevice())
 		return false;
@@ -567,6 +607,7 @@ bool DriverHelper::EnumApcQueue(const APC_QUERY& query, std::vector<APC_ENTRY>& 
 }
 
 bool DriverHelper::QueryDseStatus(DSE_STATUS_INFO& info) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	RtlZeroMemory(&info, sizeof(info));
 	if (!OpenDevice())
 		return false;
@@ -576,6 +617,7 @@ bool DriverHelper::QueryDseStatus(DSE_STATUS_INFO& info) {
 }
 
 bool DriverHelper::QueryKernelIntegrity(std::vector<KERNEL_INTEGRITY_ENTRY>& entries) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	entries.clear();
 	if (!OpenDevice())
 		return false;
@@ -596,6 +638,7 @@ bool DriverHelper::QueryKernelIntegrity(std::vector<KERNEL_INTEGRITY_ENTRY>& ent
 }
 
 bool DriverHelper::QueryPatchGuardTimers(std::vector<PATCHGUARD_TIMER_ENTRY>& entries) {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	entries.clear();
 	if (!OpenDevice())
 		return false;
@@ -616,6 +659,7 @@ bool DriverHelper::QueryPatchGuardTimers(std::vector<PATCHGUARD_TIMER_ENTRY>& en
 }
 
 USHORT DriverHelper::GetVersion() {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	USHORT version = 0;
 	if (!OpenDevice())
 		return 0;
@@ -637,6 +681,7 @@ USHORT DriverHelper::GetCurrentVersion() {
 }
 
 bool DriverHelper::CloseDevice() {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	if (_hDevice) {
 		::CloseHandle(_hDevice);
 		_hDevice = nullptr;
@@ -645,6 +690,7 @@ bool DriverHelper::CloseDevice() {
 }
 
 bool DriverHelper::IsDriverLoaded() {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	wil::unique_schandle hScm(::OpenSCManager(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE));
 	if (!hScm)
 		return false;
@@ -661,6 +707,7 @@ bool DriverHelper::IsDriverLoaded() {
 }
 
 bool DriverHelper::IsDriverInstalled() {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	wil::unique_schandle hScm(::OpenSCManager(nullptr, nullptr, SC_MANAGER_CONNECT));
 	if (!hScm)
 		return false;
@@ -670,6 +717,7 @@ bool DriverHelper::IsDriverInstalled() {
 }
 
 bool DriverHelper::RemoveDriver() {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	if (_hDevice)
 		CloseDevice();
 
@@ -695,10 +743,14 @@ bool DriverHelper::RemoveDriver() {
 }
 
 const wchar_t* DriverHelper::GetLastErrorText() {
-	return _lastErrorText;
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
+	thread_local std::wstring copy;
+	copy = _lastErrorText;
+	return copy.c_str();
 }
 
 bool DriverHelper::VerifyLoadedDriverVersion() {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	CloseDevice();
 	const auto version = GetVersion();
 	if (version == 0)
@@ -713,6 +765,7 @@ bool DriverHelper::VerifyLoadedDriverVersion() {
 }
 
 bool DriverHelper::OpenDevice() {
+	std::lock_guard<std::recursive_mutex> lock(g_DriverMutex);
 	if (_hDevice == nullptr || _hDevice == INVALID_HANDLE_VALUE) {
 		_hDevice = ::CreateFile(L"\\\\.\\KWinSys", GENERIC_WRITE | GENERIC_READ,
 			FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <Psapi.h>
 #include "KernelModuleTracker.h"
+#include "DriverHelper.h"
 #pragma comment(lib, "psapi.lib")
 
 namespace {
@@ -99,7 +100,6 @@ std::wstring WindowsBuildInfo::VersionString() const {
 
 SymbolView::SymbolView() {
 	_buildInfo = WindowsVersionDetector::Detect();
-	_symbolHelper = std::make_unique<SymbolHelper>();
 }
 
 void SymbolView::RefreshNow(SymbolScope scope) {
@@ -107,21 +107,49 @@ void SymbolView::RefreshNow(SymbolScope scope) {
 }
 
 void SymbolView::RefreshModules(SymbolScope scope) {
-	_activeScope = scope;
-	_selectedModuleIndex = -1;
-	_moduleSymbols.clear();
-	_moduleTypes.clear();
-	_typeMembers.clear();
-	_selectedTypeName.clear();
-	_selectedTypeSize = 0;
+	if (_activeScope != scope) {
+		ResetForTargetChange();
+		_activeScope = scope;
+	}
+	++_revision;
+	++_typeSelection;
+	_typeInspectionRequested = false;
+	// An invalidated load owns its copy. Do not leave a discarded job's UI spinner.
+	for (auto& module : _modules) if (module.Loading) { module.Loading = false; module.SymbolStatus = L"Not loaded"; }
+	_moduleRefreshRequested = true;
+	_modulesEnumerated = true;
+	StartModuleRefresh();
+}
 
-	_modules.clear();
+void SymbolView::StartModuleRefresh() {
+	if (!_moduleRefreshRequested || _moduleFuture.valid()) return;
+	_moduleRefreshRequested = false;
+	_moduleFuture = std::async(std::launch::async, CollectModules, TargetToken::Capture(), _revision, _activeScope);
+}
+
+SymbolView::ModuleResult SymbolView::CollectModules(TargetToken target, uint64_t revision, SymbolScope scope) {
+	ModuleResult result{ target, revision, scope };
+	if (!target.IsCurrent()) return result;
+	std::vector<KERNEL_MODULE_ENTRY> entries;
+	if (target.Remote) {
+		entries = RemoteClient::GetModuleSnapshot();
+		if (!RemoteClient::LastRequestSucceeded() || !target.IsCurrent()) return result;
+	}
+	if (target.Remote) {
+		if (scope == SymbolScope::Kernel) for (const auto& entry : entries) {
+			LoadedModuleInfo info; info.Name = Utf8ToWide(entry.Name); info.FullPath = Utf8ToWide(entry.FullPath);
+			info.BaseAddress = entry.ImageBase; info.ImageSize = entry.ImageSize;
+			info.SymbolStatus = L"Remote symbol loading unavailable"; result.Modules.push_back(std::move(info));
+		}
+		result.Succeeded = true; return result;
+	}
 	if (scope == SymbolScope::Kernel) {
 	WinSys::KernelModuleTracker tracker;
 	tracker.EnumModules();
+	if (!tracker.LastEnumerationSucceeded()) return result;
 	auto& modules = tracker.GetModules();
 
-	_modules.reserve(modules.size());
+	result.Modules.reserve(modules.size());
 
 	for (auto& km : modules) {
 		LoadedModuleInfo info;
@@ -130,24 +158,25 @@ void SymbolView::RefreshModules(SymbolScope scope) {
 		info.BaseAddress = reinterpret_cast<DWORD64>(km->ImageBase);
 		info.ImageSize = km->ImageSize;
 		info.SymbolStatus = L"Not loaded";
-		_modules.push_back(std::move(info));
+		result.Modules.push_back(std::move(info));
 	}
-		LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu kernel modules", _modules.size());
+		LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu kernel modules", result.Modules.size());
 	}
 	else {
 		HMODULE modules[1024]{};
 		DWORD needed = 0;
 		if (::EnumProcessModulesEx(::GetCurrentProcess(), modules, sizeof(modules), &needed, LIST_MODULES_ALL)) {
+			if (needed > sizeof(modules) || needed % sizeof(HMODULE)) return result;
 			auto count = static_cast<unsigned>(needed / sizeof(HMODULE));
-			_modules.reserve(count);
+			result.Modules.reserve(count);
 			for (unsigned i = 0; i < count; i++) {
 				wchar_t path[MAX_PATH]{};
 				if (!::GetModuleFileNameExW(::GetCurrentProcess(), modules[i], path, _countof(path)))
-					continue;
+					return result;
 
 				MODULEINFO mi{};
 				if (!::GetModuleInformation(::GetCurrentProcess(), modules[i], &mi, sizeof(mi)))
-					continue;
+					return result;
 
 				LoadedModuleInfo info;
 				info.FullPath = path;
@@ -156,16 +185,20 @@ void SymbolView::RefreshModules(SymbolScope scope) {
 				info.BaseAddress = reinterpret_cast<DWORD64>(mi.lpBaseOfDll);
 				info.ImageSize = mi.SizeOfImage;
 				info.SymbolStatus = L"Not loaded";
-				_modules.push_back(std::move(info));
+				result.Modules.push_back(std::move(info));
 			}
 		}
-		LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu user modules", _modules.size());
+		else return result;
+		LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu user modules", result.Modules.size());
 	}
 
-	_modulesEnumerated = true;
+	result.Succeeded = true;
+	return result;
 }
 
 void SymbolView::LoadSymbolsAsync(int moduleIndex) {
+	// Displayed cached rows belong to the prior dataset until refresh retires.
+	if (_moduleFuture.valid() || _moduleRefreshRequested) return;
 	if (moduleIndex < 0 || moduleIndex >= static_cast<int>(_modules.size()))
 		return;
 
@@ -176,18 +209,23 @@ void SymbolView::LoadSymbolsAsync(int moduleIndex) {
 	mod.Loading = true;
 	mod.SymbolStatus = L"Loading...";
 
-	std::thread([this, moduleIndex]() {
-		auto& mod = _modules[moduleIndex];
-
-		bool ok = _symbolHelper->LoadSymbolsForModule(mod);
-		if (ok) {
-			auto symbols = _symbolHelper->EnumerateSymbols(mod);
-			auto types = _symbolHelper->EnumerateTypes(mod);
-			std::lock_guard lock(_mutex);
-			_moduleSymbols[moduleIndex] = std::move(symbols);
-			_moduleTypes[moduleIndex] = std::move(types);
+	if (_loadFuture.valid() || _typeFuture.valid()) { mod.Loading = false; mod.SymbolStatus = L"Another module is loading"; return; }
+	auto target = TargetToken::Capture();
+	if (target.Remote) { mod.Loading = false; mod.SymbolStatus = L"Remote symbol loading unavailable"; return; }
+	auto helper = _symbolHelper;
+	_loadFuture = std::async(std::launch::async, [module = mod, helper, target, revision = _revision, moduleIndex]() mutable {
+		LoadResult result; result.Module = std::move(module); result.Target = target;
+		result.Revision = revision; result.Index = moduleIndex;
+		if (!target.IsCurrent()) return result;
+		if (!helper) helper = std::make_shared<SymbolHelper>();
+		result.Helper = helper;
+		if (target.IsCurrent() && helper->LoadSymbolsForModule(result.Module)) {
+			result.Symbols = helper->EnumerateSymbols(result.Module);
+			result.Types = helper->EnumerateTypes(result.Module);
 		}
-	}).detach();
+		result.Module.Loading = false;
+		return result;
+	});
 }
 
 bool SymbolView::MatchesFilter(const std::wstring& name) const {
@@ -198,16 +236,35 @@ bool SymbolView::MatchesFilter(const std::wstring& name) const {
 }
 
 void SymbolView::SelectType(const std::wstring& typeName) {
-	if (_selectedModuleIndex < 0)
-		return;
-
+	if (_moduleFuture.valid() || _moduleRefreshRequested) return;
+	if (_selectedModuleIndex < 0 || _selectedModuleIndex >= static_cast<int>(_modules.size())) return;
 	_selectedTypeName = typeName;
+	_selectedTypeSize = 0;
 	_memberFilter[0] = 0;
-	auto& cache = _typeMembers[_selectedModuleIndex];
-	if (cache.find(typeName) == cache.end()) {
-		cache[typeName] = _symbolHelper->EnumerateTypeMembers(_modules[_selectedModuleIndex].BaseAddress, typeName.c_str());
-	}
-	_selectedTypeSize = _symbolHelper->GetStructSize(_modules[_selectedModuleIndex].BaseAddress, typeName.c_str());
+	++_typeSelection;
+	auto& sizes = _typeSizes[_selectedModuleIndex];
+	auto cached = sizes.find(typeName);
+	_typeInspectionRequested = cached == sizes.end();
+	if (!_typeInspectionRequested) _selectedTypeSize = cached->second;
+	StartTypeInspection();
+}
+
+void SymbolView::StartTypeInspection() {
+	if (_moduleFuture.valid() || _moduleRefreshRequested) return;
+	if (!_typeInspectionRequested || _typeFuture.valid() || _loadFuture.valid()) return;
+	if (!_symbolHelper) { _typeInspectionRequested = false; return; }
+	if (_selectedModuleIndex < 0 || _selectedModuleIndex >= static_cast<int>(_modules.size())) { _typeInspectionRequested = false; return; }
+	_typeInspectionRequested = false;
+	TypeResult request; request.Target = TargetToken::Capture(); request.Revision = _revision;
+	request.Selection = _typeSelection; request.Index = _selectedModuleIndex; request.Name = _selectedTypeName;
+	auto base = _modules[_selectedModuleIndex].BaseAddress;
+	_typeFuture = std::async(std::launch::async, [request = std::move(request), base, helper = _symbolHelper.get()]() mutable {
+		if (request.Target.IsCurrent()) {
+			request.Members = helper->EnumerateTypeMembers(base, request.Name.c_str());
+			request.Size = helper->GetStructSize(base, request.Name.c_str());
+		}
+		return request;
+	});
 }
 
 void SymbolView::EnsureScope(SymbolScope scope) {
@@ -247,6 +304,7 @@ void SymbolView::BuildModulePane() {
 		ImGui::PushStyleColor(ImGuiCol_Text, color);
 		if (ImGui::Selectable(name.c_str(), selected)) {
 			_selectedModuleIndex = i;
+			++_typeSelection; _typeInspectionRequested = false; _selectedTypeName.clear(); _selectedTypeSize = 0;
 			if (!mod.SymbolsLoaded && !mod.Loading)
 				LoadSymbolsAsync(i);
 		}
@@ -316,12 +374,12 @@ void SymbolView::BuildSymbolsTable(SymbolTag filterTag, bool typesOnly) {
 
 	if (ImGui::BeginTable("##SymbolsTable", 4,
 		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
-		ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit)) {
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit)) {
 		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_DefaultSort, 130);
 		ImGui::TableSetupColumn("Size", 0, 70);
 		ImGui::TableSetupColumn("Tag", 0, 100);
-		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableHeadersRow();
 
 		ImGuiListClipper clipper;
@@ -407,12 +465,12 @@ void SymbolView::BuildTypeBrowser() {
 
 	if (ImGui::BeginTable("##TypeMembers", 4,
 		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
-		ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit)) {
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit)) {
 		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableSetupColumn("Offset", 0, 90);
 		ImGui::TableSetupColumn("Size", 0, 80);
 		ImGui::TableSetupColumn("Field Type", 0, 180);
-		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableHeadersRow();
 
 		for (const auto* member : filteredMembers) {
@@ -477,6 +535,7 @@ void SymbolView::BuildSymbolsPane() {
 }
 
 void SymbolView::BuildWindow(SymbolScope scope) {
+	PollAsyncResults();
 	auto version = WideToUtf8(_buildInfo.VersionString());
 	ImGui::Text("Windows Build: %s", version.c_str());
 	if (_symbolHelper && _symbolHelper->IsInitialized()) {
@@ -492,4 +551,53 @@ void SymbolView::BuildWindow(SymbolScope scope) {
 	ImGui::BeginChild("##Content", ImVec2(0, 0), false);
 	BuildSymbolsPane();
 	ImGui::EndChild();
+}
+
+SymbolView::~SymbolView() {
+	if (_loadFuture.valid()) _loadFuture.wait();
+	if (_typeFuture.valid()) _typeFuture.wait();
+	if (_moduleFuture.valid()) _moduleFuture.wait();
+}
+void SymbolView::ResetForTargetChange() {
+	++_revision; ++_typeSelection;
+	_moduleRefreshRequested = _typeInspectionRequested = false;
+	_modules.clear(); _moduleSymbols.clear(); _moduleTypes.clear(); _typeMembers.clear(); _typeSizes.clear();
+	_selectedModuleIndex = -1; _selectedTypeName.clear(); _selectedTypeSize = 0; _modulesEnumerated = false;
+}
+void SymbolView::PollAsyncResults() {
+	if (_moduleFuture.valid() && _moduleFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+		try {
+			auto result = _moduleFuture.get();
+			if (result.Succeeded && result.Target.IsCurrent() && result.Revision == _revision && result.Scope == _activeScope) {
+				_modules = std::move(result.Modules);
+				_moduleSymbols.clear(); _moduleTypes.clear(); _typeMembers.clear(); _typeSizes.clear();
+				_selectedModuleIndex = -1; _selectedTypeName.clear(); _selectedTypeSize = 0;
+				++_typeSelection; _typeInspectionRequested = false;
+			}
+		} catch (const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog, "Symbol modules refresh failed: %s", error.what()); }
+	}
+	if (_loadFuture.valid() && _loadFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+		try {
+			auto result = _loadFuture.get();
+			if (result.Helper) _symbolHelper = std::move(result.Helper);
+			if (result.Target.IsCurrent() && result.Revision == _revision && result.Index >= 0 && result.Index < static_cast<int>(_modules.size())) {
+				_modules[result.Index] = std::move(result.Module);
+				_moduleSymbols[result.Index] = std::move(result.Symbols);
+				_moduleTypes[result.Index] = std::move(result.Types);
+			}
+		} catch (const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog, "Symbol load failed: %s", error.what()); }
+	}
+	if (_typeFuture.valid() && _typeFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+		try {
+			auto result = _typeFuture.get();
+			if (result.Target.IsCurrent() && result.Revision == _revision && result.Selection == _typeSelection &&
+				result.Index == _selectedModuleIndex && result.Name == _selectedTypeName) {
+				_typeMembers[result.Index][result.Name] = std::move(result.Members);
+				_typeSizes[result.Index][result.Name] = result.Size;
+				_selectedTypeSize = result.Size;
+			}
+		} catch (const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog, "Type inspection failed: %s", error.what()); }
+	}
+	StartModuleRefresh();
+	StartTypeInspection();
 }

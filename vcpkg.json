@@ -1,6 +1,7 @@
 {
   "name": "ntwarden",
   "version-string": "0.1.0",
+  "builtin-baseline": "f7a181aa3697287f1397033aaf1568281cd38148",
   "dependencies": [
     "capstone",
     "nlohmann-json"

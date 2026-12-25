@@ -3,11 +3,14 @@
 #include <string>
 #include <vector>
 #include <future>
+#include "TargetToken.h"
 
 class IrpDispatchView {
 public:
     void BuildWindow();
     void RefreshNow();
+	void ResetForTargetChange();
+	void PollAsyncResults();
 private:
     void QueryDriver(const wchar_t* driverName);
 
@@ -23,5 +26,5 @@ private:
     std::string _selectedDriverDisplay;
     bool _queried{ false };
     bool _loading{ false };
-    std::future<std::vector<IrpEntry>> _queryFuture;
+    std::future<TargetResult<std::vector<IrpEntry>>> _queryFuture;
 };

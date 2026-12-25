@@ -16,6 +16,7 @@ public:
 	static void ClearLog(int logtype_code);
 	static char* Strdup(const char* s) { IM_ASSERT(s); size_t len = strlen(s) + 1; void* buf = malloc(len); IM_ASSERT(buf); return (char*)memcpy(buf, (const void*)s, len); }
 	static void RenderLogWindow();
+static void PollPending();
+static void Shutdown();
 
 };
-

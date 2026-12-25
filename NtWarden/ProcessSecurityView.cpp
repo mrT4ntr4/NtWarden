@@ -1,10 +1,13 @@
 ﻿#include "pch.h"
 #include "imgui.h"
 #include "ProcessSecurityView.h"
+#include "AnalysisPe.h"
+#include <stdexcept>
 #include "LoggerView.h"
 #include <TlHelp32.h>
 #include <Psapi.h>
 #include <winternl.h>
+#include "../WinSys/CpuTiming.h"
 #include <intrin.h>
 #include <capstone/capstone.h>
 #include "NativeSystem.h"
@@ -75,16 +78,12 @@ namespace {
 		return buffer;
 	}
 
-	std::string DisassembleBytes(const unsigned char* bytes, unsigned int count, unsigned long long address) {
+	std::string DisassembleBytes(const unsigned char* bytes, unsigned int count, unsigned long long address, bool is64) {
 		if (!bytes || count == 0)
 			return {};
 
 		csh handle{};
-#ifdef _WIN64
-		const cs_mode mode = CS_MODE_64;
-#else
-		const cs_mode mode = CS_MODE_32;
-#endif
+const cs_mode mode = is64 ? CS_MODE_64 : CS_MODE_32;
 		auto err = cs_open(CS_ARCH_X86, mode, &handle);
 		if (err != CS_ERR_OK)
 			return "Capstone initialization failed";
@@ -118,11 +117,22 @@ ProcessSecurityView::ProcessSecurityView() : ViewBase(0) {
 }
 
 void ProcessSecurityView::SetTargetPid(DWORD pid) {
+    if (pid == 0) _refreshRequested = false;
+    if (_targetPid == pid) return;
+    ++_generation;
+    _unbackedMem.clear(); _hollowing = {}; _stompedSections.clear(); _directSyscalls.clear();
+    _syscallStubs.clear(); _tokenInfo = {}; _jobInfo = {}; _cfgInfo = {};
+    _selectedDirectSyscall = _disasmDirectSyscall = -1; _showDirectSyscallDisasm = false;
+    _scanStatus = "Not scanned for this process";
 	_targetPid = pid;
 	_userHooksView.SetTargetPid(pid);
 }
 
 void ProcessSecurityView::RefreshNow() {
+    if (_targetPid == 0) { _refreshRequested = false; return; }
+    if (HasPendingAsync()) { _refreshRequested = true; return; }
+    _refreshRequested = false;
+    _scanStatus.clear();
 	if (_targetPid > 0) {
 		ScanUnbackedMemory(_targetPid);
 		ScanHollowing(_targetPid);
@@ -145,55 +155,34 @@ bool ProcessSecurityView::HasPendingAsync() const {
 		_userHooksView.HasPendingAsync();
 }
 
-void ProcessSecurityView::BuildWindow() {
-	BuildToolBar();
+void ProcessSecurityView::PollAsyncResults() {
+    _userHooksView.PollAsyncResults();
+    auto retire = [this](auto& future, bool& pending, auto generation, auto& output) {
+        if (!pending) return;
+        if (future.valid() && future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+        pending = false;
+        try {
+            auto result = future.get();
+            if (generation == _generation) output = std::move(result);
+        } catch (...) {
+            if (generation == _generation) { output = {}; _scanStatus = "Scan failed: evidence unavailable"; }
+        }
+    };
+    retire(_unbackedFuture, _unbackedScanning, _unbackedGeneration, _unbackedMem);
+    retire(_hollowingFuture, _hollowingScanning, _hollowingGeneration, _hollowing);
+    retire(_stompingFuture, _stompingScanning, _stompingGeneration, _stompedSections);
+    retire(_syscallFuture, _syscallScanning, _syscallGeneration, _directSyscalls);
+    retire(_stubFuture, _stubScanning, _stubGeneration, _syscallStubs);
+    retire(_tokenFuture, _tokenScanning, _tokenGeneration, _tokenInfo);
+    retire(_debugFuture, _debugScanning, _debugGeneration, _debugObjects);
+    retire(_jobFuture, _jobScanning, _jobGeneration, _jobInfo);
+    retire(_cfgFuture, _cfgScanning, _cfgGeneration, _cfgInfo);
+    if (_refreshRequested && !HasPendingAsync()) RefreshNow();
+}
 
-	// Check async results
-	if (_unbackedScanning && _unbackedFuture.valid() &&
-		_unbackedFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_unbackedMem = _unbackedFuture.get();
-		_unbackedScanning = false;
-	}
-	if (_hollowingScanning && _hollowingFuture.valid() &&
-		_hollowingFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_hollowing = _hollowingFuture.get();
-		_hollowingScanning = false;
-	}
-	if (_stompingScanning && _stompingFuture.valid() &&
-		_stompingFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_stompedSections = _stompingFuture.get();
-		_stompingScanning = false;
-	}
-	if (_syscallScanning && _syscallFuture.valid() &&
-		_syscallFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_directSyscalls = _syscallFuture.get();
-		_syscallScanning = false;
-	}
-	if (_stubScanning && _stubFuture.valid() &&
-		_stubFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_syscallStubs = _stubFuture.get();
-		_stubScanning = false;
-	}
-	if (_tokenScanning && _tokenFuture.valid() &&
-		_tokenFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_tokenInfo = _tokenFuture.get();
-		_tokenScanning = false;
-	}
-	if (_debugScanning && _debugFuture.valid() &&
-		_debugFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_debugObjects = _debugFuture.get();
-		_debugScanning = false;
-	}
-	if (_jobScanning && _jobFuture.valid() &&
-		_jobFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_jobInfo = _jobFuture.get();
-		_jobScanning = false;
-	}
-	if (_cfgScanning && _cfgFuture.valid() &&
-		_cfgFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_cfgInfo = _cfgFuture.get();
-		_cfgScanning = false;
-	}
+void ProcessSecurityView::BuildWindow() {
+    PollAsyncResults();
+    BuildToolBar();
 	constexpr float sidebarWidth = 190.0f;
 	if (BeginChild("##SecuritySidebar", ImVec2(sidebarWidth, 0), true)) {
 		if (Selectable("Unbacked Memory", _activeSection == Section::UnbackedMemory))
@@ -252,6 +241,7 @@ void ProcessSecurityView::BuildToolBar() {
 		SameLine();
 		TextDisabled("Scanning...");
 	}
+	if (!_scanStatus.empty()) TextDisabled("%s", _scanStatus.c_str());
 	Separator();
 }
 
@@ -259,6 +249,7 @@ void ProcessSecurityView::BuildToolBar() {
 
 void ProcessSecurityView::ScanUnbackedMemory(DWORD pid) {
 	if (_unbackedScanning) return;
+	_unbackedGeneration = _generation;
 	_unbackedScanning = true;
 	_unbackedFuture = std::async(std::launch::async, [pid]() -> std::vector<UnbackedMemEntry> {
 		std::vector<UnbackedMemEntry> results;
@@ -280,7 +271,11 @@ void ProcessSecurityView::ScanUnbackedMemory(DWORD pid) {
 				entry.Details = "MEM_PRIVATE + EXECUTE - Not backed by file";
 				results.push_back(std::move(entry));
 			}
-			addr = (LPBYTE)mbi.BaseAddress + mbi.RegionSize;
+			auto base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress);
+            if (!mbi.RegionSize || mbi.RegionSize > (~static_cast<ULONG_PTR>(0)) - base) break;
+            auto next = base + mbi.RegionSize;
+            if (next <= reinterpret_cast<ULONG_PTR>(addr)) break;
+            addr = reinterpret_cast<LPVOID>(next);
 		}
 		::CloseHandle(hProc);
 		return results;
@@ -295,9 +290,9 @@ void ProcessSecurityView::BuildUnbackedMemTable() {
 	if (!_unbackedMem.empty())
 		TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f), "%zu suspicious unbacked executable region(s)", _unbackedMem.size());
 	else if (_targetPid > 0)
-		TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "No unbacked executable memory found.");
+		TextDisabled("No findings returned. Coverage may be unavailable or incomplete.");
 
-	if (BeginTable("unbackedMemTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
+	if (BeginTable("unbackedMemTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("Base Address", ImGuiTableColumnFlags_WidthFixed, 140.0f);
 		TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 100.0f);
@@ -323,6 +318,7 @@ void ProcessSecurityView::BuildUnbackedMemTable() {
 
 void ProcessSecurityView::ScanHollowing(DWORD pid) {
 	if (_hollowingScanning) return;
+	_hollowingGeneration = _generation;
 	_hollowingScanning = true;
 	_hollowingFuture = std::async(std::launch::async, [pid]() -> HollowingResult {
 		HollowingResult result{};
@@ -332,34 +328,31 @@ void ProcessSecurityView::ScanHollowing(DWORD pid) {
 		auto NtQIP = GetNtQueryInformationProcess();
 		if (!NtQIP) { ::CloseHandle(hProc); return result; }
 
-		PROCESS_BASIC_INFORMATION pbi{};
-		ULONG retLen = 0;
-		if (NtQIP(hProc, ProcessBasicInformation, &pbi, sizeof(pbi), &retLen) != 0) {
-			::CloseHandle(hProc);
-			return result;
-		}
-
+        PROCESS_BASIC_INFORMATION pbi{}; ULONG retLen{}; SIZE_T bytesRead{};
+        BOOL wow64{};
+        if (!IsWow64Process(hProc, &wow64) || NtQIP(hProc, ProcessBasicInformation, &pbi, sizeof(pbi), &retLen) != 0) { CloseHandle(hProc); return result; }
+        ULONG_PTR peb = reinterpret_cast<ULONG_PTR>(pbi.PebBaseAddress);
+        size_t width = sizeof(ULONG_PTR), offset = sizeof(ULONG_PTR) == 8 ? 0x10 : 0x08;
 #ifdef _WIN64
-		unsigned long long pebImageBase = 0;
-		SIZE_T bytesRead = 0;
-		if (::ReadProcessMemory(hProc, (PBYTE)pbi.PebBaseAddress + 0x10, &pebImageBase, sizeof(pebImageBase), &bytesRead)) {
-			result.PebImageBase = pebImageBase;
-		}
-#else
-		unsigned long pebImageBase = 0;
-		SIZE_T bytesRead = 0;
-		if (::ReadProcessMemory(hProc, (PBYTE)pbi.PebBaseAddress + 0x08, &pebImageBase, sizeof(pebImageBase), &bytesRead)) {
-			result.PebImageBase = pebImageBase;
-		}
+        if (wow64) {
+            if (NtQIP(hProc, static_cast<PROCESSINFOCLASS>(26), &peb, sizeof(peb), &retLen) != 0 || !peb) { CloseHandle(hProc); return result; }
+            width = 4; offset = 0x08;
+        }
 #endif
-
-		IMAGE_DOS_HEADER dosHeader{};
-		if (::ReadProcessMemory(hProc, (PVOID)result.PebImageBase, &dosHeader, sizeof(dosHeader), &bytesRead) && dosHeader.e_magic == IMAGE_DOS_SIGNATURE) {
-			IMAGE_NT_HEADERS ntHeaders{};
-			if (::ReadProcessMemory(hProc, (PBYTE)result.PebImageBase + dosHeader.e_lfanew, &ntHeaders, sizeof(ntHeaders), &bytesRead) && ntHeaders.Signature == IMAGE_NT_SIGNATURE) {
-				result.ActualImageBase = ntHeaders.OptionalHeader.ImageBase;
-			}
-		}
+        if (!ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(peb + offset), &result.PebImageBase, width, &bytesRead) || bytesRead != width || !result.PebImageBase) { CloseHandle(hProc); return result; }
+        // The snapshot's first module is the main executable's actual mapping.
+        // Preferred OptionalHeader.ImageBase legitimately differs under ASLR.
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        MODULEENTRY32W module{}; module.dwSize = sizeof(module);
+        if (snapshot != INVALID_HANDLE_VALUE) {
+            if (Module32FirstW(snapshot, &module)) {
+                MEMORY_BASIC_INFORMATION mapping{};
+                if (VirtualQueryEx(hProc, module.modBaseAddr, &mapping, sizeof(mapping)) == sizeof(mapping) &&
+                    mapping.Type == MEM_IMAGE && mapping.AllocationBase == module.modBaseAddr)
+                    result.ActualImageBase = reinterpret_cast<ULONG_PTR>(module.modBaseAddr);
+            }
+            CloseHandle(snapshot);
+        }
 
 		WCHAR imagePath[MAX_PATH]{};
 		DWORD pathSize = MAX_PATH;
@@ -368,7 +361,7 @@ void ProcessSecurityView::ScanHollowing(DWORD pid) {
 
 		result.Mismatched = (result.PebImageBase != 0 && result.ActualImageBase != 0 &&
 			result.PebImageBase != result.ActualImageBase);
-		result.Scanned = true;
+		result.Scanned = result.PebImageBase != 0 && result.ActualImageBase != 0;
 		::CloseHandle(hProc);
 		return result;
 	});
@@ -386,7 +379,7 @@ void ProcessSecurityView::BuildHollowingPanel() {
 
 	if (_hollowing.Mismatched) {
 		TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "POSSIBLE PROCESS HOLLOWING DETECTED!");
-		Text("PEB ImageBaseAddress and PE header ImageBase do not match.");
+		Text("PEB ImageBaseAddress and actual main-image mapping do not match.");
 	}
 	else {
 		TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "No hollowing indicators found.");
@@ -395,7 +388,7 @@ void ProcessSecurityView::BuildHollowingPanel() {
 	Separator();
 	Text("Image Path: %s", _hollowing.ImagePath.c_str());
 	Text("PEB ImageBaseAddress: 0x%llX", _hollowing.PebImageBase);
-	Text("PE Header ImageBase:  0x%llX", _hollowing.ActualImageBase);
+	Text("Actual Image Mapping: 0x%llX", _hollowing.ActualImageBase);
 	Text("Match: %s", _hollowing.Mismatched ? "MISMATCH" : "OK");
 }
 
@@ -403,86 +396,38 @@ void ProcessSecurityView::BuildHollowingPanel() {
 
 void ProcessSecurityView::ScanModuleStomping(DWORD pid) {
 	if (_stompingScanning) return;
+	_stompingGeneration = _generation;
 	_stompingScanning = true;
 	_stompingFuture = std::async(std::launch::async, [pid]() -> std::vector<StompedSection> {
-		std::vector<StompedSection> results;
-		HANDLE hSnap = ::CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-		if (hSnap == INVALID_HANDLE_VALUE) return results;
-
-		HANDLE hProc = ::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
-		if (!hProc) { ::CloseHandle(hSnap); return results; }
-
-		MODULEENTRY32W me{};
-		me.dwSize = sizeof(me);
-		if (::Module32FirstW(hSnap, &me)) {
-			do {
-				// Load the disk copy
-				HANDLE hFile = ::CreateFileW(me.szExePath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-				if (hFile == INVALID_HANDLE_VALUE) continue;
-
-				DWORD fileSize = ::GetFileSize(hFile, nullptr);
-				if (fileSize == 0 || fileSize > 256 * 1024 * 1024) { ::CloseHandle(hFile); continue; }
-
-				std::vector<BYTE> diskImage(fileSize);
-				DWORD bytesRead = 0;
-				if (!::ReadFile(hFile, diskImage.data(), fileSize, &bytesRead, nullptr) || bytesRead != fileSize) {
-					::CloseHandle(hFile);
-					continue;
-				}
-				::CloseHandle(hFile);
-
-				auto* dosHeader = (IMAGE_DOS_HEADER*)diskImage.data();
-				if (dosHeader->e_magic != IMAGE_DOS_SIGNATURE) continue;
-				auto* ntHeaders = (IMAGE_NT_HEADERS*)(diskImage.data() + dosHeader->e_lfanew);
-				if (ntHeaders->Signature != IMAGE_NT_SIGNATURE) continue;
-
-				auto* sections = IMAGE_FIRST_SECTION(ntHeaders);
-				for (WORD i = 0; i < ntHeaders->FileHeader.NumberOfSections; i++) {
-					// Only check executable sections (.text)
-					if (!(sections[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
-
-					DWORD sectionRva = sections[i].VirtualAddress;
-					DWORD rawSize = sections[i].SizeOfRawData;
-					DWORD rawOffset = sections[i].PointerToRawData;
-
-					if (rawOffset + rawSize > fileSize) continue;
-					DWORD compareSize = min(rawSize, sections[i].Misc.VirtualSize);
-					if (compareSize == 0) continue;
-
-					std::vector<BYTE> memSection(compareSize);
-					SIZE_T read = 0;
-					if (!::ReadProcessMemory(hProc, me.modBaseAddr + sectionRva, memSection.data(), compareSize, &read) || read != compareSize)
-						continue;
-
-					// Compare bytes
-					DWORD patchedCount = 0;
-					for (DWORD j = 0; j < compareSize; j++) {
-						if (memSection[j] != diskImage[rawOffset + j])
-							patchedCount++;
-					}
-
-					if (patchedCount > 0) {
-						StompedSection entry;
-						entry.ModuleName = std::string((char*)me.szModule, (char*)me.szModule + wcslen(me.szModule));
-						// Convert wide to narrow
-						int len = ::WideCharToMultiByte(CP_UTF8, 0, me.szModule, -1, nullptr, 0, nullptr, nullptr);
-						entry.ModuleName.resize(len > 0 ? len - 1 : 0);
-						if (len > 0) ::WideCharToMultiByte(CP_UTF8, 0, me.szModule, -1, entry.ModuleName.data(), len, nullptr, nullptr);
-
-						entry.SectionName = std::string((char*)sections[i].Name, strnlen((char*)sections[i].Name, 8));
-						entry.MemoryAddress = (unsigned long long)(me.modBaseAddr + sectionRva);
-						entry.SectionSize = compareSize;
-						entry.PatchedBytes = patchedCount;
-						entry.IsPatched = true;
-						results.push_back(std::move(entry));
-					}
-				}
-			} while (::Module32NextW(hSnap, &me));
-		}
-
-		::CloseHandle(hProc);
-		::CloseHandle(hSnap);
-		return results;
+        std::vector<StompedSection> results;
+        wil::unique_tool_help_snapshot snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid));
+        wil::unique_handle process(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid));
+        if (snapshot.get() == INVALID_HANDLE_VALUE || !process) throw std::runtime_error("module evidence unavailable");
+        MODULEENTRY32W module{}; module.dwSize = sizeof(module);
+        if (!Module32FirstW(snapshot.get(), &module)) throw std::runtime_error("module enumeration unavailable");
+        do {
+            std::vector<BYTE> disk; AnalysisPe::Image image;
+            if (!AnalysisPe::LoadFile(module.szExePath, disk) || !AnalysisPe::Parse(disk.data(), disk.size(), image) ||
+                !AnalysisPe::Relocate(disk, reinterpret_cast<ULONG_PTR>(module.modBaseAddr))) {
+                StompedSection missing; missing.ModuleName = WideToUtf8(module.szModule); missing.SectionName = "unavailable"; results.push_back(std::move(missing)); continue;
+            }
+            for (auto& section : image.Sections) {
+                if (!(section.Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+                DWORD size = (std::min)(section.SizeOfRawData, section.Misc.VirtualSize ? section.Misc.VirtualSize : section.SizeOfRawData);
+                if (!size) continue;
+                StompedSection entry; entry.ModuleName = WideToUtf8(module.szModule);
+                entry.SectionName.assign(reinterpret_cast<const char*>(section.Name), strnlen(reinterpret_cast<const char*>(section.Name), 8));
+                entry.MemoryAddress = reinterpret_cast<ULONG_PTR>(module.modBaseAddr) + section.VirtualAddress; entry.SectionSize = size;
+                std::vector<BYTE> memory(size); SIZE_T read{};
+                if (!ReadProcessMemory(process.get(), reinterpret_cast<LPCVOID>(entry.MemoryAddress), memory.data(), size, &read) || read != size) {
+                    entry.SectionName += " (unavailable)"; results.push_back(std::move(entry)); continue;
+                }
+                if (!AnalysisPe::Differences(disk.data(), disk.size(), section.VirtualAddress, memory.data(), size, entry.PatchedBytes)) throw std::runtime_error("comparison unavailable");
+                entry.IsPatched = entry.PatchedBytes != 0;
+                if (entry.IsPatched) results.push_back(std::move(entry));
+            }
+        } while (Module32NextW(snapshot.get(), &module));
+        return results;
 	});
 }
 
@@ -493,11 +438,11 @@ void ProcessSecurityView::BuildModuleStompingTable() {
 	}
 
 	if (!_stompedSections.empty())
-		TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f), "%zu stomped section(s) found", _stompedSections.size());
+		TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f), "%zu changed or unavailable section(s); review details", _stompedSections.size());
 	else if (_targetPid > 0)
-		TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "No module stomping detected.");
+		TextDisabled("No findings returned. Coverage may be unavailable or incomplete.");
 
-	if (BeginTable("stompingTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
+	if (BeginTable("stompingTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("Module");
 		TableSetupColumn("Section", ImGuiTableColumnFlags_WidthFixed, 80.0f);
@@ -513,7 +458,7 @@ void ProcessSecurityView::BuildModuleStompingTable() {
 			TableSetColumnIndex(1); Text("%s", entry.SectionName.c_str());
 			TableSetColumnIndex(2); Text("0x%llX", entry.MemoryAddress);
 			TableSetColumnIndex(3); Text("0x%X", entry.SectionSize);
-			TableSetColumnIndex(4); TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%u", entry.PatchedBytes);
+			TableSetColumnIndex(4); if (entry.IsPatched) TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%u", entry.PatchedBytes); else TextDisabled("Unavailable");
 		}
 		EndTable();
 	}
@@ -526,15 +471,22 @@ void ProcessSecurityView::ScanDirectSyscalls(DWORD pid) {
 	_selectedDirectSyscall = -1;
 	_disasmDirectSyscall = -1;
 	_showDirectSyscallDisasm = false;
+	_syscallGeneration = _generation;
 	_syscallScanning = true;
 	_syscallFuture = std::async(std::launch::async, [pid]() -> std::vector<DirectSyscallEntry> {
 		std::vector<DirectSyscallEntry> results;
 		HANDLE hProc = ::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
 		if (!hProc) return results;
 
-		// Get ntdll range
-		HMODULE hNtdll = nullptr;
-		MODULEINFO ntdllInfo{};
+		BOOL wow64{};
+        if (!IsWow64Process(hProc, &wow64)) { CloseHandle(hProc); return results; }
+#ifdef _WIN64
+        bool targetIs64 = wow64 == FALSE;
+#else
+        bool targetIs64 = false;
+#endif
+        // WOW64 can contain both native and 32-bit ntdll mappings.
+        std::vector<std::pair<ULONGLONG, ULONGLONG>> ntdllRanges;
 		{
 			HANDLE hSnap = ::CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
 			if (hSnap != INVALID_HANDLE_VALUE) {
@@ -545,10 +497,8 @@ void ProcessSecurityView::ScanDirectSyscalls(DWORD pid) {
 						CStringW name(me.szModule);
 						name.MakeLower();
 						if (name == L"ntdll.dll") {
-							hNtdll = me.hModule;
-							ntdllInfo.lpBaseOfDll = me.modBaseAddr;
-							ntdllInfo.SizeOfImage = me.modBaseSize;
-							break;
+							auto base = reinterpret_cast<ULONG_PTR>(me.modBaseAddr);
+                            ntdllRanges.push_back({ base, base + me.modBaseSize });
 						}
 					} while (::Module32NextW(hSnap, &me));
 				}
@@ -556,8 +506,7 @@ void ProcessSecurityView::ScanDirectSyscalls(DWORD pid) {
 			}
 		}
 
-		unsigned long long ntdllBase = (unsigned long long)ntdllInfo.lpBaseOfDll;
-		unsigned long long ntdllEnd = ntdllBase + ntdllInfo.SizeOfImage;
+
 
 		// Scan all executable memory regions for syscall instructions (0F 05)
 		MEMORY_BASIC_INFORMATION mbi{};
@@ -566,7 +515,7 @@ void ProcessSecurityView::ScanDirectSyscalls(DWORD pid) {
 			if (mbi.State == MEM_COMMIT && IsExecuteProtect(mbi.Protect) && mbi.RegionSize < 64 * 1024 * 1024) {
 				unsigned long long regionBase = (unsigned long long)mbi.BaseAddress;
 				// Skip ntdll itself
-				bool isNtdll = (regionBase >= ntdllBase && regionBase < ntdllEnd);
+				bool isNtdll = std::any_of(ntdllRanges.begin(), ntdllRanges.end(), [regionBase](const auto& range) { return regionBase >= range.first && regionBase < range.second; });
 
 				if (!isNtdll && mbi.RegionSize > 0) {
 					std::vector<BYTE> regionData(mbi.RegionSize);
@@ -584,9 +533,7 @@ void ProcessSecurityView::ScanDirectSyscalls(DWORD pid) {
 								// Try to identify the module
 								WCHAR modName[MAX_PATH]{};
 								if (::GetMappedFileNameW(hProc, (LPVOID)(regionBase), modName, MAX_PATH)) {
-									int len = ::WideCharToMultiByte(CP_UTF8, 0, modName, -1, nullptr, 0, nullptr, nullptr);
-									entry.Module.resize(len > 0 ? len - 1 : 0);
-									if (len > 0) ::WideCharToMultiByte(CP_UTF8, 0, modName, -1, entry.Module.data(), len, nullptr, nullptr);
+									entry.Module = WideToUtf8(modName);
 								}
 								else {
 									entry.Module = "(unbacked)";
@@ -609,7 +556,7 @@ void ProcessSecurityView::ScanDirectSyscalls(DWORD pid) {
 								entry.ByteCount = static_cast<unsigned int>(sampleCount);
 								if (sampleCount > 0) {
 									memcpy(entry.Bytes, regionData.data() + start, sampleCount);
-									entry.Disassembly = DisassembleBytes(entry.Bytes, entry.ByteCount, regionBase + start);
+									entry.Disassembly = DisassembleBytes(entry.Bytes, entry.ByteCount, regionBase + start, targetIs64);
 								}
 
 								results.push_back(std::move(entry));
@@ -619,7 +566,11 @@ void ProcessSecurityView::ScanDirectSyscalls(DWORD pid) {
 					}
 				}
 			}
-			addr = (LPBYTE)mbi.BaseAddress + mbi.RegionSize;
+			auto base = reinterpret_cast<ULONG_PTR>(mbi.BaseAddress);
+            if (!mbi.RegionSize || mbi.RegionSize > (~static_cast<ULONG_PTR>(0)) - base) break;
+            auto next = base + mbi.RegionSize;
+            if (next <= reinterpret_cast<ULONG_PTR>(addr)) break;
+            addr = reinterpret_cast<LPVOID>(next);
 			if (results.size() > 500) break;
 		}
 
@@ -637,9 +588,9 @@ void ProcessSecurityView::BuildDirectSyscallTable() {
 	if (!_directSyscalls.empty())
 		TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%zu direct syscall(s) outside ntdll!", _directSyscalls.size());
 	else if (_targetPid > 0)
-		TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "No direct syscalls found outside ntdll.");
+		TextDisabled("No findings returned. Coverage may be unavailable or incomplete.");
 
-	if (BeginTable("directSyscallTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
+	if (BeginTable("directSyscallTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 140.0f);
 		TableSetupColumn("Module");
@@ -750,97 +701,47 @@ void ProcessSecurityView::BuildDirectSyscallDetails() {
 
 void ProcessSecurityView::ScanSyscallStubs(DWORD pid) {
 	if (_stubScanning) return;
+	_stubGeneration = _generation;
 	_stubScanning = true;
 	_stubFuture = std::async(std::launch::async, [pid]() -> std::vector<SyscallStubEntry> {
-		std::vector<SyscallStubEntry> results;
-
-		// Load a clean copy of ntdll from disk
-		WCHAR ntdllPath[MAX_PATH]{};
-		::GetSystemDirectoryW(ntdllPath, MAX_PATH);
-		::wcscat_s(ntdllPath, L"\\ntdll.dll");
-
-		HMODULE hDiskNtdll = ::LoadLibraryExW(ntdllPath, nullptr, DONT_RESOLVE_DLL_REFERENCES);
-		if (!hDiskNtdll) return results;
-
-		// Get in-memory ntdll of the target process
-		HANDLE hProc = ::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
-		if (!hProc) { ::FreeLibrary(hDiskNtdll); return results; }
-
-		HMODULE hRemoteNtdll = nullptr;
-		{
-			HANDLE hSnap = ::CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-			if (hSnap != INVALID_HANDLE_VALUE) {
-				MODULEENTRY32W me{};
-				me.dwSize = sizeof(me);
-				if (::Module32FirstW(hSnap, &me)) {
-					do {
-						CStringW name(me.szModule);
-						name.MakeLower();
-						if (name == L"ntdll.dll") {
-							hRemoteNtdll = (HMODULE)me.modBaseAddr;
-							break;
-						}
-					} while (::Module32NextW(hSnap, &me));
-				}
-				::CloseHandle(hSnap);
-			}
-		}
-
-		if (!hRemoteNtdll) { ::CloseHandle(hProc); ::FreeLibrary(hDiskNtdll); return results; }
-
-		// Enumerate exports from disk ntdll to find Nt/Zw functions
-		auto* dosHeader = (IMAGE_DOS_HEADER*)hDiskNtdll;
-		auto* ntHeaders = (IMAGE_NT_HEADERS*)((BYTE*)hDiskNtdll + dosHeader->e_lfanew);
-		auto& exportDir = ntHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-		if (exportDir.VirtualAddress == 0) { ::CloseHandle(hProc); ::FreeLibrary(hDiskNtdll); return results; }
-
-		auto* exports = (IMAGE_EXPORT_DIRECTORY*)((BYTE*)hDiskNtdll + exportDir.VirtualAddress);
-		auto* names = (DWORD*)((BYTE*)hDiskNtdll + exports->AddressOfNames);
-		auto* ordinals = (WORD*)((BYTE*)hDiskNtdll + exports->AddressOfNameOrdinals);
-		auto* functions = (DWORD*)((BYTE*)hDiskNtdll + exports->AddressOfFunctions);
-
-		for (DWORD i = 0; i < exports->NumberOfNames && i < 4096; i++) {
-			const char* funcName = (const char*)((BYTE*)hDiskNtdll + names[i]);
-			// Only check Nt* functions (syscall stubs), skip Zw duplicates
-			if (funcName[0] != 'N' || funcName[1] != 't') continue;
-			if (strncmp(funcName, "Ntdll", 5) == 0) continue;
-
-			DWORD funcRva = functions[ordinals[i]];
-			BYTE* diskFunc = (BYTE*)hDiskNtdll + funcRva;
-			BYTE* remoteFunc = (BYTE*)hRemoteNtdll + funcRva;
-
-			// Read first 16 bytes from disk and memory
-			BYTE diskBytes[16]{};
-			BYTE memBytes[16]{};
-			memcpy(diskBytes, diskFunc, 16);
-
-			SIZE_T bytesRead = 0;
-			if (!::ReadProcessMemory(hProc, remoteFunc, memBytes, 16, &bytesRead) || bytesRead < 16)
-				continue;
-
-			bool patched = (memcmp(diskBytes, memBytes, 16) != 0);
-
-			SyscallStubEntry entry;
-			entry.FunctionName = funcName;
-			entry.Address = (unsigned long long)remoteFunc;
-			memcpy(entry.DiskBytes, diskBytes, 16);
-			memcpy(entry.MemoryBytes, memBytes, 16);
-			entry.IsPatched = patched;
-
-			// Extract service number from disk stub: mov eax, <num> (B8 XX XX XX XX)
-			if (diskBytes[0] == 0x4C && diskBytes[3] == 0xB8) {
-				entry.ServiceNumber = *(unsigned long*)&diskBytes[4];
-			}
-
-			if (patched)
-				results.insert(results.begin(), std::move(entry)); // patched entries first
-			else
-				results.push_back(std::move(entry));
-		}
-
-		::CloseHandle(hProc);
-		::FreeLibrary(hDiskNtdll);
-		return results;
+        std::vector<SyscallStubEntry> results;
+        wil::unique_handle process(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid));
+        if (!process) throw std::runtime_error("process unavailable");
+        BOOL wow64{}; if (!IsWow64Process(process.get(), &wow64)) throw std::runtime_error("target bitness unavailable");
+        wil::unique_tool_help_snapshot snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid));
+        if (snapshot.get() == INVALID_HANDLE_VALUE) throw std::runtime_error("modules unavailable");
+        MODULEENTRY32W module{}; module.dwSize = sizeof(module);
+        bool found = false;
+        if (Module32FirstW(snapshot.get(), &module)) do {
+            if (_wcsicmp(module.szModule, L"ntdll.dll")) continue;
+            std::vector<BYTE> disk; AnalysisPe::Image image; AnalysisPe::Exports exports;
+            // Read the target module's own path independently: no loader cache reuse.
+            if (!AnalysisPe::LoadFile(module.szExePath, disk) || !AnalysisPe::Parse(disk.data(), disk.size(), image)) continue;
+#ifdef _WIN64
+            if (image.Is64 == (wow64 != FALSE)) continue;
+#endif
+            if (!AnalysisPe::Relocate(disk, reinterpret_cast<ULONG_PTR>(module.modBaseAddr)) ||
+                !AnalysisPe::GetExports(disk.data(), disk.size(), image, exports)) throw std::runtime_error("reference unavailable");
+            found = true;
+            for (DWORD i = 0; i < exports.Directory.NumberOfNames; ++i) {
+                auto name = AnalysisPe::String(disk.data(), disk.size(), exports.Names[i]);
+                if (!name || strncmp(name, "Nt", 2) || strncmp(name, "Ntdll", 5) == 0) continue;
+                DWORD rva = exports.Functions[exports.Ordinals[i]];
+                if (!AnalysisPe::Executable(image, rva)) continue;
+                if (!AnalysisPe::Range(disk.size(), rva, 16)) throw std::runtime_error("stub out of range");
+                SyscallStubEntry entry; entry.FunctionName = name; entry.Address = reinterpret_cast<ULONG_PTR>(module.modBaseAddr) + rva;
+                memcpy(entry.DiskBytes, disk.data() + rva, 16); SIZE_T read{};
+                if (!ReadProcessMemory(process.get(), reinterpret_cast<LPCVOID>(entry.Address), entry.MemoryBytes, 16, &read) || read != 16) {
+                    entry.Available = false;
+                } else { DWORD changes{}; entry.Available = AnalysisPe::Differences(disk.data(), disk.size(), rva, entry.MemoryBytes, 16, changes); entry.IsPatched = changes != 0; }
+                if (entry.DiskBytes[0] == 0x4c && entry.DiskBytes[3] == 0xb8) memcpy(&entry.ServiceNumber, entry.DiskBytes + 4, 4);
+                else if (!image.Is64 && entry.DiskBytes[0] == 0xb8) memcpy(&entry.ServiceNumber, entry.DiskBytes + 1, 4);
+                results.push_back(std::move(entry));
+            }
+            break;
+        } while (Module32NextW(snapshot.get(), &module));
+        if (!found || results.empty()) throw std::runtime_error("target ntdll comparison unavailable");
+        return results;
 	});
 }
 
@@ -855,10 +756,9 @@ void ProcessSecurityView::BuildSyscallStubTable() {
 
 	if (patchedCount > 0)
 		TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%d patched syscall stub(s)!", patchedCount);
-	else if (!_syscallStubs.empty())
-		TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "All %zu syscall stubs match disk. No hooks detected.", _syscallStubs.size());
+	else TextDisabled("Review per-stub evidence below; unavailable reads are not clean results.");
 
-	if (BeginTable("stubTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
+	if (BeginTable("stubTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("Function");
 		TableSetupColumn("SSN", ImGuiTableColumnFlags_WidthFixed, 60.0f);
@@ -874,7 +774,8 @@ void ProcessSecurityView::BuildSyscallStubTable() {
 			TableSetColumnIndex(1); Text("0x%X", entry.ServiceNumber);
 			TableSetColumnIndex(2); Text("0x%llX", entry.Address);
 			TableSetColumnIndex(3);
-			if (entry.IsPatched) TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "HOOKED");
+			if (!entry.Available) TextDisabled("Unavailable");
+            else if (entry.IsPatched) TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "HOOKED");
 			else TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "Clean");
 			TableSetColumnIndex(4);
 			if (entry.IsPatched) {
@@ -885,7 +786,7 @@ void ProcessSecurityView::BuildSyscallStubTable() {
 				Text("%s", buf);
 			}
 			else {
-				TextDisabled("Match");
+				TextDisabled(entry.Available ? "Match" : "Unavailable");
 			}
 		}
 		EndTable();
@@ -896,6 +797,7 @@ void ProcessSecurityView::BuildSyscallStubTable() {
 
 void ProcessSecurityView::ScanTokens(DWORD pid) {
 	if (_tokenScanning) return;
+	_tokenGeneration = _generation;
 	_tokenScanning = true;
 	_tokenFuture = std::async(std::launch::async, [pid]() -> TokenInfo {
 		TokenInfo info{};
@@ -912,9 +814,10 @@ void ProcessSecurityView::ScanTokens(DWORD pid) {
 		HANDLE hToken = nullptr;
 		if (!::OpenProcessToken(hProc, TOKEN_QUERY, &hToken)) { ::CloseHandle(hProc); return info; }
 
+		info.Scanned = true;
 		BYTE userBuf[256]{};
 		DWORD userSize = 0;
-		if (::GetTokenInformation(hToken, TokenUser, userBuf, sizeof(userBuf), &userSize)) {
+		if (BOOL known = ::GetTokenInformation(hToken, TokenUser, userBuf, sizeof(userBuf), &userSize); (info.Scanned &= known != FALSE), known) {
 			auto* tokenUser = (TOKEN_USER*)userBuf;
 			WCHAR name[128]{}, domain[128]{};
 			DWORD nameLen = 128, domainLen = 128;
@@ -925,12 +828,12 @@ void ProcessSecurityView::ScanTokens(DWORD pid) {
 
 		TOKEN_ELEVATION elevation{};
 		DWORD elevSize = 0;
-		if (::GetTokenInformation(hToken, TokenElevation, &elevation, sizeof(elevation), &elevSize))
+		if (BOOL known = ::GetTokenInformation(hToken, TokenElevation, &elevation, sizeof(elevation), &elevSize); (info.Scanned &= known != FALSE), known)
 			info.IsElevated = elevation.TokenIsElevated != 0;
 
 		BYTE integrityBuf[256]{};
 		DWORD integritySize = 0;
-		if (::GetTokenInformation(hToken, TokenIntegrityLevel, integrityBuf, sizeof(integrityBuf), &integritySize)) {
+		if (BOOL known = ::GetTokenInformation(hToken, TokenIntegrityLevel, integrityBuf, sizeof(integrityBuf), &integritySize); (info.Scanned &= known != FALSE), known) {
 			auto* tml = (TOKEN_MANDATORY_LABEL*)integrityBuf;
 			auto* subAuthCount = ::GetSidSubAuthorityCount(tml->Label.Sid);
 			if (subAuthCount && *subAuthCount > 0) {
@@ -945,12 +848,12 @@ void ProcessSecurityView::ScanTokens(DWORD pid) {
 
 		DWORD sessionId = 0;
 		DWORD sessionSize = 0;
-		if (::GetTokenInformation(hToken, TokenSessionId, &sessionId, sizeof(sessionId), &sessionSize))
+		if (BOOL known = ::GetTokenInformation(hToken, TokenSessionId, &sessionId, sizeof(sessionId), &sessionSize); (info.Scanned &= known != FALSE), known)
 			info.SessionId = sessionId;
 
 		BYTE privBuf[2048]{};
 		DWORD privSize = 0;
-		if (::GetTokenInformation(hToken, TokenPrivileges, privBuf, sizeof(privBuf), &privSize)) {
+		if (BOOL known = ::GetTokenInformation(hToken, TokenPrivileges, privBuf, sizeof(privBuf), &privSize); (info.Scanned &= known != FALSE), known) {
 			auto* privs = (TOKEN_PRIVILEGES*)privBuf;
 			static const char* suspiciousPrivs[] = {
 				"SeDebugPrivilege", "SeTcbPrivilege", "SeAssignPrimaryTokenPrivilege",
@@ -976,10 +879,11 @@ void ProcessSecurityView::ScanTokens(DWORD pid) {
 
 		TOKEN_TYPE tokenType;
 		DWORD typeSize = 0;
-		if (::GetTokenInformation(hToken, TokenType, &tokenType, sizeof(tokenType), &typeSize))
+		if (BOOL known = ::GetTokenInformation(hToken, TokenType, &tokenType, sizeof(tokenType), &typeSize); (info.Scanned &= known != FALSE), known)
 			info.IsImpersonating = (tokenType == TokenImpersonation);
 
-		::CloseHandle(hToken);
+		info.Scanned = info.Scanned && !info.UserName.empty() && !info.IntegrityString.empty();
+        ::CloseHandle(hToken);
 		::CloseHandle(hProc);
 		return info;
 	});
@@ -990,7 +894,7 @@ void ProcessSecurityView::BuildTokenPanel() {
 		Text("Inspecting token state...");
 		return;
 	}
-	if (_tokenInfo.ProcessId == 0) {
+	if (_tokenInfo.ProcessId == 0 || !_tokenInfo.Scanned) {
 		TextDisabled("Token data is not available yet for this process.");
 		return;
 	}
@@ -1030,6 +934,7 @@ void ProcessSecurityView::BuildTokenPanel() {
 
 void ProcessSecurityView::ScanDebugObjects() {
 	if (_debugScanning) return;
+	_debugGeneration = _generation;
 	_debugScanning = true;
 	_debugFuture = std::async(std::launch::async, []() -> std::vector<DebugObjectEntry> {
 		std::vector<DebugObjectEntry> results;
@@ -1084,10 +989,10 @@ void ProcessSecurityView::BuildDebugObjectTable() {
 	if (!_debugObjects.empty())
 		TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f), "%zu process(es) with debug objects attached", _debugObjects.size());
 	else
-		TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "No processes with debug objects found.");
+		TextDisabled("No findings returned. Coverage may be unavailable or incomplete.");
 	Separator();
 
-	if (BeginTable("debugObjTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
+	if (BeginTable("debugObjTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("PID", ImGuiTableColumnFlags_WidthFixed, 60.0f);
 		TableSetupColumn("Image Name");
@@ -1126,22 +1031,9 @@ void ProcessSecurityView::ScanHypervisor() {
 		_hypervisorInfo.VendorId = vendor;
 	}
 
-	// Timing-based detection: measure RDTSC around CPUID
-	constexpr int iterations = 100;
-	unsigned long long totalRdtsc = 0, totalCpuid = 0;
-	for (int i = 0; i < iterations; i++) {
-		unsigned long long start = __rdtsc();
-		unsigned long long end = __rdtsc();
-		totalRdtsc += (end - start);
-
-		start = __rdtsc();
-		__cpuid(cpuInfo, 0);
-		end = __rdtsc();
-		totalCpuid += (end - start);
-	}
-	_hypervisorInfo.AvgRdtscCycles = totalRdtsc / iterations;
-	_hypervisorInfo.AvgCpuidCycles = totalCpuid / iterations;
-	_hypervisorInfo.TimingAnomaly = (_hypervisorInfo.AvgCpuidCycles > 500); // Typical bare metal is ~100-200 cycles
+	_hypervisorInfo.AvgRdtscCycles = CpuTiming::MeasureAverage(100, [] {});
+	_hypervisorInfo.AvgCpuidCycles = CpuTiming::MeasureAverage(100, [&] { __cpuid(cpuInfo, 0); });
+	_hypervisorInfo.TimingAnomaly = _hypervisorInfo.AvgRdtscCycles != 0 && _hypervisorInfo.AvgCpuidCycles > 500;
 	_hypervisorInfo.Scanned = true;
 }
 
@@ -1157,13 +1049,17 @@ void ProcessSecurityView::BuildHypervisorPanel() {
 
 	Separator();
 	Text("Timing Analysis:");
+	if (!_hypervisorInfo.AvgRdtscCycles || !_hypervisorInfo.AvgCpuidCycles) {
+		TextDisabled("Timing unavailable: too few valid samples.");
+		return;
+	}
 	Text("  Avg RDTSC-RDTSC: %llu cycles", _hypervisorInfo.AvgRdtscCycles);
 	Text("  Avg CPUID cycles: %llu cycles", _hypervisorInfo.AvgCpuidCycles);
 
 	if (_hypervisorInfo.TimingAnomaly)
-		TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f), "Timing anomaly detected: CPUID takes >500 cycles (possible VM interception)");
+		TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f), "Average CPUID timing exceeded 500 cycles.");
 	else
-		TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "No significant timing anomaly.");
+		TextUnformatted("Average CPUID timing was within the threshold.");
 
 	Separator();
 	TextDisabled("Note: Timing thresholds are heuristic. Results may vary by CPU.");
@@ -1173,6 +1069,7 @@ void ProcessSecurityView::BuildHypervisorPanel() {
 
 void ProcessSecurityView::ScanJobObjects(DWORD pid) {
 	if (_jobScanning) return;
+	_jobGeneration = _generation;
 	_jobScanning = true;
 	_jobFuture = std::async(std::launch::async, [pid]() -> JobObjectInfo {
 		JobObjectInfo info{};
@@ -1182,7 +1079,7 @@ void ProcessSecurityView::ScanJobObjects(DWORD pid) {
 		if (!hProc) return info;
 
 		BOOL inJob = FALSE;
-		::IsProcessInJob(hProc, nullptr, &inJob);
+		info.MembershipKnown = ::IsProcessInJob(hProc, nullptr, &inJob) != FALSE;
 		info.InJob = inJob != FALSE;
 
 		WCHAR imagePath[MAX_PATH]{};
@@ -1192,25 +1089,6 @@ void ProcessSecurityView::ScanJobObjects(DWORD pid) {
 			info.ImageName = WideToUtf8(name ? name + 1 : imagePath);
 		}
 
-		if (info.InJob) {
-			JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acctInfo{};
-			if (::QueryInformationJobObject(nullptr, JobObjectBasicAccountingInformation, &acctInfo, sizeof(acctInfo), nullptr)) {
-				info.ActiveProcesses = acctInfo.ActiveProcesses;
-				info.TotalProcesses = acctInfo.TotalProcesses;
-			}
-
-			JOBOBJECT_EXTENDED_LIMIT_INFORMATION extInfo{};
-			if (::QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &extInfo, sizeof(extInfo), nullptr)) {
-				info.ProcessMemoryLimit = extInfo.ProcessMemoryLimit;
-				info.JobMemoryLimit = extInfo.JobMemoryLimit;
-				if (extInfo.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS)
-					info.ActiveProcessLimit = extInfo.BasicLimitInformation.ActiveProcessLimit;
-			}
-
-			JOBOBJECT_BASIC_UI_RESTRICTIONS uiInfo{};
-			if (::QueryInformationJobObject(nullptr, JobObjectBasicUIRestrictions, &uiInfo, sizeof(uiInfo), nullptr))
-				info.UIRestrictions = uiInfo.UIRestrictionsClass;
-		}
 
 		::CloseHandle(hProc);
 		return info;
@@ -1222,7 +1100,7 @@ void ProcessSecurityView::BuildJobObjectPanel() {
 		Text("Inspecting job object state...");
 		return;
 	}
-	if (_jobInfo.ProcessId == 0) {
+	if (_jobInfo.ProcessId == 0 || !_jobInfo.MembershipKnown) {
 		TextDisabled("Job object data is not available yet for this process.");
 		return;
 	}
@@ -1236,32 +1114,15 @@ void ProcessSecurityView::BuildJobObjectPanel() {
 	}
 
 	Separator();
-	TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f), "Process is running inside a job object (sandbox/EDR restriction)");
-	Text("Active Processes: %u", _jobInfo.ActiveProcesses);
-	Text("Total Processes: %u", _jobInfo.TotalProcesses);
-	if (_jobInfo.ActiveProcessLimit > 0)
-		Text("Active Process Limit: %u", _jobInfo.ActiveProcessLimit);
-	if (_jobInfo.ProcessMemoryLimit > 0)
-		Text("Process Memory Limit: %llu bytes", _jobInfo.ProcessMemoryLimit);
-	if (_jobInfo.JobMemoryLimit > 0)
-		Text("Job Memory Limit: %llu bytes", _jobInfo.JobMemoryLimit);
-	if (_jobInfo.UIRestrictions != 0) {
-		Text("UI Restrictions: 0x%X", _jobInfo.UIRestrictions);
-		if (_jobInfo.UIRestrictions & JOB_OBJECT_UILIMIT_DESKTOP) BulletText("Desktop access restricted");
-		if (_jobInfo.UIRestrictions & JOB_OBJECT_UILIMIT_DISPLAYSETTINGS) BulletText("Display settings restricted");
-		if (_jobInfo.UIRestrictions & JOB_OBJECT_UILIMIT_EXITWINDOWS) BulletText("Exit windows restricted");
-		if (_jobInfo.UIRestrictions & JOB_OBJECT_UILIMIT_GLOBALATOMS) BulletText("Global atoms restricted");
-		if (_jobInfo.UIRestrictions & JOB_OBJECT_UILIMIT_HANDLES) BulletText("Handle access restricted");
-		if (_jobInfo.UIRestrictions & JOB_OBJECT_UILIMIT_READCLIPBOARD) BulletText("Clipboard read restricted");
-		if (_jobInfo.UIRestrictions & JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS) BulletText("System parameters restricted");
-		if (_jobInfo.UIRestrictions & JOB_OBJECT_UILIMIT_WRITECLIPBOARD) BulletText("Clipboard write restricted");
-	}
+	TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f), "Process is running inside a job object");
+    TextDisabled("Detailed job limits/accounting unavailable: no handle to the target job.");
 }
 
 /* =============== CFG Status =============== */
 
 void ProcessSecurityView::ScanCfgStatus(DWORD pid) {
 	if (_cfgScanning) return;
+	_cfgGeneration = _generation;
 	_cfgScanning = true;
 	_cfgFuture = std::async(std::launch::async, [pid]() -> CfgInfo {
 		CfgInfo info{};
@@ -1283,14 +1144,14 @@ void ProcessSecurityView::ScanCfgStatus(DWORD pid) {
 		} cfgPolicy{};
 
 		if (::GetProcessMitigationPolicy(hProc, ProcessControlFlowGuardPolicy, &cfgPolicy, sizeof(cfgPolicy))) {
-			info.CfgEnabled = cfgPolicy.EnableControlFlowGuard != 0;
+			info.Scanned = true;
+            info.CfgEnabled = cfgPolicy.EnableControlFlowGuard != 0;
 			info.CfgStrictMode = cfgPolicy.StrictMode != 0;
 			info.CfgExportSuppression = cfgPolicy.EnableExportSuppression != 0;
 			info.XfgEnabled = cfgPolicy.EnableXfg != 0;
 			info.XfgAuditMode = cfgPolicy.EnableXfgAuditMode != 0;
 		}
 
-		info.Scanned = true;
 		::CloseHandle(hProc);
 		return info;
 	});

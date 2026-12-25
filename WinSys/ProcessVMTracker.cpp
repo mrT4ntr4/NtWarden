@@ -1,18 +1,22 @@
 #include "pch.h"
 #include "ProcessVMTracker.h"
 #include <unordered_map>
+#include <limits>
+#include <cstdint>
 
 using namespace WinSys;
 
 bool MemoryRegionItem::operator==(const MemoryRegionItem& other) const {
-	return BaseAddress == other.BaseAddress && Protect == other.Protect && State == other.State;
+	return BaseAddress == other.BaseAddress && AllocationBase == other.AllocationBase
+		&& AllocationProtect == other.AllocationProtect && RegionSize == other.RegionSize
+		&& Protect == other.Protect && State == other.State && Type == other.Type;
 }
 
 struct ProcessVMTracker::Impl {
 	Impl(HANDLE hProcess) : _hProcess(hProcess) {
 	}
 
-	Impl(DWORD pid) : Impl(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+	Impl(DWORD pid) : Impl(::OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid)) {
 	}
 
 	bool IsValid() const {
@@ -35,9 +39,12 @@ struct ProcessVMTracker::Impl {
 	}
 
 	size_t EnumRegions();
+	bool LastEnumerationSucceeded() const { return _lastEnumerationSucceeded; }
 
 private:
 	HANDLE _hProcess;
+	bool _hasSnapshot{ false };
+	bool _lastEnumerationSucceeded{false};
 	std::vector<std::shared_ptr<MemoryRegionItem>> _items, _newItems, _deletedItems;
 	std::unordered_map<MemoryRegionItem, std::shared_ptr<MemoryRegionItem>> _set;
 };
@@ -53,6 +60,8 @@ ProcessVMTracker::~ProcessVMTracker() = default;
 bool ProcessVMTracker::IsValid() const {
 	return _impl->IsValid();
 }
+
+bool ProcessVMTracker::LastEnumerationSucceeded() const { return _impl->LastEnumerationSucceeded(); }
 
 const std::vector<std::shared_ptr<MemoryRegionItem>>& ProcessVMTracker::GetRegions() const {
 	return _impl->GetRegions();
@@ -71,43 +80,39 @@ size_t ProcessVMTracker::EnumRegions() {
 }
 
 size_t ProcessVMTracker::Impl::EnumRegions() {
-	if (!IsValid())
-		return 0;
+	_lastEnumerationSucceeded=false;
+	_newItems.clear(); _deletedItems.clear();
+	if (!IsValid()) return _items.size();
 
-	auto count = _items.size();
-	_items.clear();
-	_items.reserve(count == 0 ? 1024 : count + 32);
-	_newItems.clear();
-	_newItems.reserve(count == 0 ? 1024 : 32);
-	_deletedItems.clear();
-	_deletedItems.reserve(16);
-
-	BYTE* address = nullptr;
-	auto oldItems = _set;
+	// Stage the whole walk; neither displayed records nor the identity map change
+	// on a failed/truncated query. VQEx's documented end is INVALID_PARAMETER
+	// above this target's address space, not the inspecting process's bounds.
+	std::vector<std::shared_ptr<MemoryRegionItem>> items;
+	std::unordered_map<MemoryRegionItem,std::shared_ptr<MemoryRegionItem>> next;
+	items.reserve(_items.empty() ? 1024 : _items.size()+32);
+	next.reserve(_set.size());
+	uintptr_t address=0;
 	for (;;) {
-		auto mi = std::make_shared<MemoryRegionItem>();
-		if (0 == ::VirtualQueryEx(_hProcess, address, mi.get(), sizeof(MEMORY_BASIC_INFORMATION)))
+		auto mi=std::make_shared<MemoryRegionItem>();
+		auto bytes=::VirtualQueryEx(_hProcess,reinterpret_cast<void*>(address),mi.get(),sizeof(MEMORY_BASIC_INFORMATION));
+		if (!bytes) {
+			auto error=::GetLastError();
+			DWORD exitCode=0;
+			if(error!=ERROR_INVALID_PARAMETER || !::GetExitCodeProcess(_hProcess,&exitCode) || exitCode!=STILL_ACTIVE)
+				return _items.size();
 			break;
-
-		if (count == 0) {
-			_set.insert({ *mi, mi });
 		}
-		else {
-			if (_set.find(*mi) == _set.end()) {
-				// new item
-				_newItems.push_back(mi);
-				_set.insert({ *mi, mi });
-			}
-			else {
-				oldItems.erase(*mi);
-			}
-
-			for (auto& [key, mi] : oldItems)
-				_deletedItems.push_back(mi);
-		}
-		_items.push_back(mi);
-		address += mi->RegionSize;
+		auto base=reinterpret_cast<uintptr_t>(mi->BaseAddress);
+		if(bytes!=sizeof(MEMORY_BASIC_INFORMATION) || base!=address || !mi->RegionSize ||
+			mi->RegionSize>(std::numeric_limits<uintptr_t>::max)()-base)
+			return _items.size();
+		auto end=base+mi->RegionSize;
+		if(end<=address) return _items.size();
+		next.emplace(*mi,mi); items.push_back(std::move(mi)); address=end;
 	}
-
+	for(const auto& mi:items) if(_hasSnapshot && !_set.count(*mi)) _newItems.push_back(mi);
+	for(const auto& [key,mi]:_set) if(!next.count(key)) _deletedItems.push_back(mi);
+	_set=std::move(next); _items=std::move(items);
+	_hasSnapshot=true; _lastEnumerationSucceeded=true;
 	return _items.size();
 }

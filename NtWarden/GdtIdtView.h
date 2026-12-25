@@ -3,11 +3,14 @@
 #include "ViewBase.h"
 #include "../KWinSys/KWinSysPublic.h"
 #include <future>
+#include "TargetToken.h"
 
 class GdtIdtView {
 public:
 	void BuildWindow();
 	void RefreshNow();
+	void ResetForTargetChange();
+	void PollAsyncResults();
 
 private:
 	void RefreshGdt();
@@ -21,6 +24,6 @@ private:
 	bool _idtLoaded{ false };
 	bool _gdtLoading{ false };
 	bool _idtLoading{ false };
-	std::future<GDT_INFO> _gdtFuture;
-	std::future<IDT_INFO> _idtFuture;
+	std::future<TargetResult<GDT_INFO>> _gdtFuture;
+	std::future<TargetResult<IDT_INFO>> _idtFuture;
 };

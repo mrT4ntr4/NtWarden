@@ -15,6 +15,7 @@ public:
 	void RefreshNow();
 	void SetTargetPid(DWORD pid);
 	bool HasPendingAsync() const;
+	void PollAsyncResults();
 
 private:
 	enum class Section {
@@ -34,6 +35,8 @@ private:
 	/* ---- Common ---- */
 	void BuildToolBar();
 	DWORD _targetPid{ 0 };
+	unsigned long long _generation{ 0 };
+    bool _refreshRequested{ false };
 	bool _scanning{ false };
 	std::string _scanStatus;
 	Section _activeSection{ Section::UnbackedMemory };
@@ -54,6 +57,7 @@ private:
 	void BuildUnbackedMemTable();
 	std::future<std::vector<UnbackedMemEntry>> _unbackedFuture;
 	bool _unbackedScanning{ false };
+	unsigned long long _unbackedGeneration{ 0 };
 
 	/* ---- Process Hollowing Detection ---- */
 	struct HollowingResult {
@@ -68,6 +72,7 @@ private:
 	void BuildHollowingPanel();
 	std::future<HollowingResult> _hollowingFuture;
 	bool _hollowingScanning{ false };
+	unsigned long long _hollowingGeneration{ 0 };
 
 	/* ---- Module Stomping Detection ---- */
 	struct StompedSection {
@@ -83,6 +88,7 @@ private:
 	void BuildModuleStompingTable();
 	std::future<std::vector<StompedSection>> _stompingFuture;
 	bool _stompingScanning{ false };
+	unsigned long long _stompingGeneration{ 0 };
 
 	/* ---- Direct Syscall Detection ---- */
 	struct DirectSyscallEntry {
@@ -103,6 +109,7 @@ private:
 	void BuildDirectSyscallDetails();
 	std::future<std::vector<DirectSyscallEntry>> _syscallFuture;
 	bool _syscallScanning{ false };
+	unsigned long long _syscallGeneration{ 0 };
 	int _selectedDirectSyscall{ -1 };
 	int _disasmDirectSyscall{ -1 };
 	bool _showDirectSyscallDisasm{ false };
@@ -115,12 +122,14 @@ private:
 		unsigned char MemoryBytes[16]{};
 		unsigned char DiskBytes[16]{};
 		bool IsPatched{ false };
+        bool Available{ false };
 	};
 	void ScanSyscallStubs(DWORD pid);
 	std::vector<SyscallStubEntry> _syscallStubs;
 	void BuildSyscallStubTable();
 	std::future<std::vector<SyscallStubEntry>> _stubFuture;
 	bool _stubScanning{ false };
+	unsigned long long _stubGeneration{ 0 };
 
 	/* ---- Token Manipulation Detection ---- */
 	struct TokenInfo {
@@ -136,12 +145,14 @@ private:
 		std::vector<std::string> Privileges;
 		std::vector<std::string> EnabledPrivileges;
 		bool SuspiciousPrivileges{ false };
+        bool Scanned{ false };
 	};
 	void ScanTokens(DWORD pid);
 	TokenInfo _tokenInfo;
 	void BuildTokenPanel();
 	std::future<TokenInfo> _tokenFuture;
 	bool _tokenScanning{ false };
+	unsigned long long _tokenGeneration{ 0 };
 
 	/* ---- Debug Object Detection ---- */
 	struct DebugObjectEntry {
@@ -155,6 +166,7 @@ private:
 	void BuildDebugObjectTable();
 	std::future<std::vector<DebugObjectEntry>> _debugFuture;
 	bool _debugScanning{ false };
+	unsigned long long _debugGeneration{ 0 };
 
 	/* ---- Hypervisor Presence Detection ---- */
 	struct HypervisorInfo {
@@ -174,6 +186,7 @@ private:
 		unsigned long ProcessId{ 0 };
 		std::string ImageName;
 		bool InJob{ false };
+		bool MembershipKnown{ false };
 		unsigned long ActiveProcesses{ 0 };
 		unsigned long TotalProcesses{ 0 };
 		unsigned long long ProcessMemoryLimit{ 0 };
@@ -188,6 +201,7 @@ private:
 	void BuildJobObjectPanel();
 	std::future<JobObjectInfo> _jobFuture;
 	bool _jobScanning{ false };
+	unsigned long long _jobGeneration{ 0 };
 
 	/* ---- CFG Status ---- */
 	struct CfgInfo {
@@ -206,6 +220,7 @@ private:
 	void BuildCfgPanel();
 	std::future<CfgInfo> _cfgFuture;
 	bool _cfgScanning{ false };
+	unsigned long long _cfgGeneration{ 0 };
 
 	UserHooksView _userHooksView;
 };

@@ -17,6 +17,8 @@ namespace WinSys {
 		ProcessManager& operator=(const ProcessManager&) = delete;
 
 		size_t EnumProcesses();
+		// A failed query keeps the last snapshot and clears the change lists.
+		[[nodiscard]] bool LastEnumerationSucceeded() const noexcept;
 		size_t EnumProcessesAndThreads(uint32_t pid = 0, size_t extraBytesProcess = 0, size_t extraBytesThread = 0);
 
 		[[nodiscard]] std::vector<std::shared_ptr<ProcessInfo>>& GetProcesses();

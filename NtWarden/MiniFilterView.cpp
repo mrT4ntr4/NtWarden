@@ -2,6 +2,8 @@
 #include "MiniFilterView.h"
 #include "ImGuiExt.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
+#include "RenderPolicy.h"
 #include "LoggerView.h"
 #include "Utils.h"
 #include <fltUser.h>
@@ -9,7 +11,7 @@
 #pragma comment(lib, "FltLib.lib")
 
 ImGuiTableFlags MiniFilterView::table_flags =
-	ImGuiTableFlags_ScrollX |
+	ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths |
 	ImGuiTableFlags_ScrollY |
 	ImGuiTableFlags_BordersV |
 	ImGuiTableFlags_BordersOuterH |
@@ -19,14 +21,15 @@ ImGuiTableFlags MiniFilterView::table_flags =
 	ImGuiTableFlags_SortTristate |
 	ImGuiTableFlags_Resizable;
 
-void MiniFilterView::Refresh() {
-	_filters.clear();
-	_instances.clear();
-	_selectedFilter = -1;
-	_selectedFilterName.clear();
+void MiniFilterView::Refresh() { _requestFilters=true; PollAsyncResults(); }
+TargetResult<MiniFilterView::Snapshot> MiniFilterView::CollectFilters(TargetToken target) {
+ TargetResult<Snapshot> result{target}; if(!target.IsCurrent()) return result;
 
-	if (RemoteClient::IsConnected()) {
+	if (target.Remote) {
 		auto remote = RemoteClient::GetMiniFilters();
+		const bool ok = RemoteClient::LastRequestSucceeded();
+		if (!ok || !target.IsCurrent()) return result;
+		result.Value.FilterRows.clear();
 		for (const auto& m : remote) {
 			MiniFilterEntry entry{};
 			int chars;
@@ -38,12 +41,13 @@ void MiniFilterView::Refresh() {
 			if (chars > 0) ::MultiByteToWideChar(CP_UTF8, 0, m.Altitude, -1, entry.Altitude.data(), chars);
 			entry.NumberOfInstances = m.Instances;
 			entry.FrameID = m.FrameId;
-			_filters.push_back(std::move(entry));
+			result.Value.FilterRows.push_back(std::move(entry));
 		}
-	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu minifilter drivers (remote)", _filters.size());
-		return;
+	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu minifilter drivers (remote)", result.Value.FilterRows.size());
+		result.Succeeded=true; return result;
 	}
 
+	result.Value.FilterRows.clear();
 	HANDLE hFind = INVALID_HANDLE_VALUE;
 	BYTE buffer[4096];
 	PFILTER_AGGREGATE_STANDARD_INFORMATION info;
@@ -77,7 +81,7 @@ void MiniFilterView::Refresh() {
 				}
 				entry.FrameID = mf.FrameID;
 				entry.NumberOfInstances = mf.NumberOfInstances;
-				_filters.push_back(std::move(entry));
+				result.Value.FilterRows.push_back(std::move(entry));
 			}
 			else if (info->Flags == FLTFL_ASI_IS_LEGACYFILTER) {
 				auto& lf = info->Type.LegacyFilter;
@@ -94,7 +98,7 @@ void MiniFilterView::Refresh() {
 				}
 				entry.FrameID = 0;
 				entry.NumberOfInstances = 0;
-				_filters.push_back(std::move(entry));
+				result.Value.FilterRows.push_back(std::move(entry));
 			}
 
 			if (info->NextEntryOffset == 0)
@@ -113,15 +117,19 @@ void MiniFilterView::Refresh() {
 	if (hFind != INVALID_HANDLE_VALUE)
 		FilterFindClose(hFind);
 
-	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu minifilter drivers", _filters.size());
+	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu minifilter drivers", result.Value.FilterRows.size());
+
+	result.Succeeded=hr==HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS); return result;
 }
 
-static void EnumFilterInstances(const std::wstring& filterName, std::vector<MiniFilterInstanceEntry>& instances) {
-	instances.clear();
-
-	if (RemoteClient::IsConnected()) {
+static void EnumFilterInstances(const std::wstring& filterName, std::vector<MiniFilterInstanceEntry>& instances, bool* succeeded=nullptr, TargetToken target=TargetToken::Capture()) {
+	if(succeeded) *succeeded=false;
+	if (target.Remote) {
 		auto narrow = Utils::WideToUtf8(filterName.c_str());
 		auto remote = RemoteClient::GetFilterInstances(narrow);
+		const bool ok = RemoteClient::LastRequestSucceeded();
+		if (!ok || !target.IsCurrent()) return;
+		instances.clear();
 		for (const auto& fi : remote) {
 			MiniFilterInstanceEntry inst{};
 			int chars;
@@ -133,9 +141,11 @@ static void EnumFilterInstances(const std::wstring& filterName, std::vector<Mini
 			if (chars > 0) ::MultiByteToWideChar(CP_UTF8, 0, fi.VolumeName, -1, inst.VolumeName.data(), chars);
 			instances.push_back(std::move(inst));
 		}
+		if(succeeded) *succeeded=true;
 		return;
 	}
 
+	instances.clear();
 	HANDLE hFind = INVALID_HANDLE_VALUE;
 	BYTE buffer[4096];
 	DWORD bytesReturned = 0;
@@ -182,9 +192,41 @@ static void EnumFilterInstances(const std::wstring& filterName, std::vector<Mini
 
 	if (hFind != INVALID_HANDLE_VALUE)
 		FilterInstanceFindClose(hFind);
+	if(succeeded) *succeeded=hr==HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS);
 }
 
+void MiniFilterView::RequestInstances(const std::wstring& name) {
+ // Row selection must not publish a completed refresh while the table owns
+ // references into _filters. The next frame's poll starts this request.
+ _requestInstances=name;
+}
+void MiniFilterView::PollAsyncResults() {
+ if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_refreshFuture.get(); if(result.CanPublish()) {
+   if(result.Value.Filters) { _filters=std::move(result.Value.FilterRows); _instances.clear(); _selectedFilter=-1; _selectedFilterName.clear(); }
+   else if(result.Value.Name==_selectedFilterName) _instances=std::move(result.Value.Instances);
+   _loadFailed=false;
+  } else if(result.Target.IsCurrent()) _loadFailed=true;
+  } catch(const std::exception& error) { _loadFailed=true; LoggerView::AddLog(LoggerView::UserModeLog,"Filter refresh failed: %s",error.what()); }
+ }
+ if(_refreshFuture.valid()) return;
+ auto target=TargetToken::Capture();
+ if(_requestFilters) {
+  _requestFilters=false; _requestInstances.clear();
+  _refreshFuture=std::async(std::launch::async,[target] { auto result=CollectFilters(target); WakeUi(); return result; });
+ } else if(!_requestInstances.empty()) {
+  auto name=std::move(_requestInstances); _requestInstances.clear();
+  _refreshFuture=std::async(std::launch::async,[target,name] {
+   TargetResult<Snapshot> result{target}; result.Value.Filters=false; result.Value.Name=name;
+   if(!target.IsCurrent()) return result;
+   EnumFilterInstances(name,result.Value.Instances,&result.Succeeded,target); WakeUi(); return result;
+  });
+ }
+}
 void MiniFilterView::BuildWindow() {
+	PollAsyncResults();
+	if(_loadFailed) ImGui::TextDisabled("Filter refresh failed; cached data retained.");
+	if(_refreshFuture.valid()) ImGui::TextDisabled("Refreshing filters...");
 	if (_needsRefresh) {
 		Refresh();
 		_needsRefresh = false;
@@ -197,7 +239,7 @@ void MiniFilterView::BuildWindow() {
 	float filterTableHeight = TEXT_BASE_HEIGHT * 14;
 	if (ImGui::BeginTable("MiniFiltersTable", 4, table_flags, ImVec2(0.0f, filterTableHeight))) {
 		ImGui::TableSetupScrollFreeze(0, 1);
-		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("Altitude", ImGuiTableColumnFlags_WidthFixed, 100.0f);
 		ImGui::TableSetupColumn("Instances", ImGuiTableColumnFlags_WidthFixed, 80.0f);
 		ImGui::TableSetupColumn("Frame", ImGuiTableColumnFlags_WidthFixed, 60.0f);
@@ -218,9 +260,10 @@ void MiniFilterView::BuildWindow() {
 				bool selected = (_selectedFilter == row);
 				if (ImGui::Selectable(name.c_str(), selected,
 					ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowItemOverlap)) {
+					if (_selectedFilterName != f.FilterName) _instances.clear();
 					_selectedFilter = row;
 					_selectedFilterName = f.FilterName;
-					EnumFilterInstances(_selectedFilterName, _instances);
+					RequestInstances(_selectedFilterName);
 				}
 
 				ImGui::TableNextColumn();
@@ -246,8 +289,8 @@ void MiniFilterView::BuildWindow() {
 
 		if (ImGui::BeginTable("FilterInstancesTable", 2, table_flags, ImVec2(0.0f, TEXT_BASE_HEIGHT * 8))) {
 			ImGui::TableSetupScrollFreeze(0, 1);
-			ImGui::TableSetupColumn("Instance Name", ImGuiTableColumnFlags_WidthStretch);
-			ImGui::TableSetupColumn("Volume", ImGuiTableColumnFlags_WidthStretch);
+			ImGui::TableSetupColumn("Instance Name", ImGuiTableColumnFlags_WidthFixed);
+			ImGui::TableSetupColumn("Volume", ImGuiTableColumnFlags_WidthFixed);
 			ImGui::TableHeadersRow();
 
 			for (int i = 0; i < (int)_instances.size(); i++) {
@@ -269,3 +312,5 @@ void MiniFilterView::BuildWindow() {
 		ImGui::TextDisabled("Select a filter above to see its instances");
 	}
 }
+
+void MiniFilterView::ResetForTargetChange() { _requestFilters=false; _requestInstances.clear(); _filters.clear(); _instances.clear(); _selectedFilter = -1; _selectedFilterName.clear(); _needsRefresh = true; _loadFailed = false; }

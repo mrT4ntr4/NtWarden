@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "imgui.h"
 #include "UserHooksView.h"
+#include "AnalysisPe.h"
 #include <algorithm>
 #include "SortHelper.h"
 #include "ImGuiExt.h"
@@ -33,16 +34,12 @@ namespace {
 		return buffer;
 	}
 
-	std::string DisassembleBytes(const unsigned char* bytes, unsigned int count, unsigned long long address) {
+	std::string DisassembleBytes(const unsigned char* bytes, unsigned int count, unsigned long long address, bool is64) {
 		if (!bytes || count == 0)
 			return {};
 
 		csh handle{};
-#ifdef _WIN64
-		const cs_mode mode = CS_MODE_64;
-#else
-		const cs_mode mode = CS_MODE_32;
-#endif
+const cs_mode mode = is64 ? CS_MODE_64 : CS_MODE_32;
 		auto err = cs_open(CS_ARCH_X86, mode, &handle);
 		if (err != CS_ERR_OK)
 			return "Capstone initialization failed";
@@ -100,33 +97,20 @@ namespace {
 	}
 
 	bool IsExecutableRva(BYTE* imageBase, SIZE_T imageSize, DWORD rva) {
-		if (!imageBase || rva >= imageSize)
-			return false;
-
-		auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(imageBase);
-		if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-			return false;
-
-		auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(imageBase + dos->e_lfanew);
-		if (nt->Signature != IMAGE_NT_SIGNATURE)
-			return false;
-
-		auto* section = IMAGE_FIRST_SECTION(nt);
-		for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++) {
-			DWORD sectionStart = section[i].VirtualAddress;
-			DWORD sectionSize = section[i].Misc.VirtualSize ? section[i].Misc.VirtualSize : section[i].SizeOfRawData;
-			DWORD sectionEnd = sectionStart + sectionSize;
-			if (rva >= sectionStart && rva < sectionEnd)
-				return (section[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
-		}
-
-		return false;
-	}
+        AnalysisPe::Image image;
+        return AnalysisPe::Parse(imageBase, imageSize, image) && AnalysisPe::Executable(image, rva);
+    }
 }
 
 UserHooksView::UserHooksView() : ViewBase(0) {}
 
 void UserHooksView::SetTargetPid(DWORD pid) {
+    if (pid == 0) _refreshRequested = false;
+    if (_targetPid == pid) return;
+    ++_generation;
+    _hooks.clear(); _selectedHook.reset(); _disasmHook.reset();
+    _scanned = false; _complete = false; _suspiciousCount = 0;
+    _scanStatus = "Not scanned for this process";
 	_targetPid = pid;
 }
 
@@ -139,7 +123,7 @@ static std::string ResolveModuleForAddress(HANDLE hProcess, ULONG_PTR address) {
 	if (!EnumProcessModulesEx(hProcess, modules, sizeof(modules), &cbNeeded, LIST_MODULES_ALL))
 		return {};
 
-	DWORD count = cbNeeded / sizeof(HMODULE);
+	DWORD count = (std::min)(cbNeeded / DWORD(sizeof(HMODULE)), DWORD(_countof(modules)));
 	for (DWORD i = 0; i < count; i++) {
 		MODULEINFO mi{};
 		if (!GetModuleInformation(hProcess, modules[i], &mi, sizeof(mi)))
@@ -161,71 +145,15 @@ static std::string ResolveModuleForAddress(HANDLE hProcess, ULONG_PTR address) {
  * Returns a heap-allocated buffer (caller must free) and sets imageSize.
  */
 static BYTE* LoadDiskImage(HANDLE hProcess, HMODULE hModule, SIZE_T& outSize) {
-	outSize = 0;
-	char path[MAX_PATH]{};
-	if (!GetModuleFileNameExA(hProcess, hModule, path, MAX_PATH))
-		return nullptr;
-
-	HANDLE hFile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-	if (hFile == INVALID_HANDLE_VALUE)
-		return nullptr;
-
-	DWORD fileSize = GetFileSize(hFile, nullptr);
-	if (fileSize == INVALID_FILE_SIZE || fileSize == 0) {
-		CloseHandle(hFile);
-		return nullptr;
-	}
-
-	HANDLE hMapping = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
-	CloseHandle(hFile);
-	if (!hMapping)
-		return nullptr;
-
-	auto* mappedBase = (BYTE*)MapViewOfFile(hMapping, FILE_MAP_READ, 0, 0, 0);
-	CloseHandle(hMapping);
-	if (!mappedBase)
-		return nullptr;
-
-	/* Parse PE to get SizeOfImage */
-	auto* dos = (IMAGE_DOS_HEADER*)mappedBase;
-	if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
-		UnmapViewOfFile(mappedBase);
-		return nullptr;
-	}
-
-	auto* nt = (IMAGE_NT_HEADERS*)(mappedBase + dos->e_lfanew);
-	if (nt->Signature != IMAGE_NT_SIGNATURE) {
-		UnmapViewOfFile(mappedBase);
-		return nullptr;
-	}
-
-	SIZE_T imageSize = nt->OptionalHeader.SizeOfImage;
-	auto* image = (BYTE*)VirtualAlloc(nullptr, imageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-	if (!image) {
-		UnmapViewOfFile(mappedBase);
-		return nullptr;
-	}
-
-	/* Copy headers */
-	memcpy(image, mappedBase, nt->OptionalHeader.SizeOfHeaders);
-
-	/* Copy sections */
-	auto* section = IMAGE_FIRST_SECTION(nt);
-	for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++) {
-		if (section[i].SizeOfRawData == 0 || section[i].PointerToRawData == 0)
-			continue;
-		if (section[i].PointerToRawData + section[i].SizeOfRawData > fileSize)
-			continue;
-		if (section[i].VirtualAddress + section[i].SizeOfRawData > imageSize)
-			continue;
-		memcpy(image + section[i].VirtualAddress,
-			mappedBase + section[i].PointerToRawData,
-			section[i].SizeOfRawData);
-	}
-
-	UnmapViewOfFile(mappedBase);
-	outSize = imageSize;
-	return image;
+    outSize = 0;
+    wchar_t path[MAX_PATH]{};
+    std::vector<BYTE> mapped;
+    DWORD pathLength = GetModuleFileNameExW(hProcess, hModule, path, MAX_PATH);
+    if (!pathLength || pathLength >= MAX_PATH ||
+        !AnalysisPe::LoadFile(path, mapped) || !AnalysisPe::Relocate(mapped, reinterpret_cast<ULONG_PTR>(hModule))) return nullptr;
+    auto image = static_cast<BYTE*>(VirtualAlloc(nullptr, mapped.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!image) return nullptr;
+    memcpy(image, mapped.data(), mapped.size()); outSize = mapped.size(); return image;
 }
 
 /*
@@ -340,7 +268,7 @@ bool UserHooksView::IsTargetMicrosoftSigned(HANDLE hProcess, const std::string& 
 	DWORD cbNeeded = 0;
 	bool result = false;
 	if (EnumProcessModulesEx(hProcess, modules, sizeof(modules), &cbNeeded, LIST_MODULES_ALL)) {
-		DWORD count = cbNeeded / sizeof(HMODULE);
+		DWORD count = (std::min)(cbNeeded / DWORD(sizeof(HMODULE)), DWORD(_countof(modules)));
 		for (DWORD i = 0; i < count; i++) {
 			char name[MAX_PATH]{};
 			if (!GetModuleBaseNameA(hProcess, modules[i], name, MAX_PATH))
@@ -364,151 +292,78 @@ bool UserHooksView::IsTargetMicrosoftSigned(HANDLE hProcess, const std::string& 
 void UserHooksView::ScanModuleIATStatic(HANDLE hProcess, HMODULE hModule, const std::string& moduleName,
 	BYTE* localImage, SIZE_T imageSize, ScanResult& result, SignatureCache& sigCache) {
 
-	auto* dos = (IMAGE_DOS_HEADER*)localImage;
-	auto* nt = (IMAGE_NT_HEADERS*)(localImage + dos->e_lfanew);
-
-	DWORD importRVA = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-	DWORD importSize = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
-	if (importRVA == 0 || importSize == 0)
-		return;
-	if (importRVA >= imageSize)
-		return;
-
-	auto* importDesc = (IMAGE_IMPORT_DESCRIPTOR*)(localImage + importRVA);
-
-	for (; importDesc->Name != 0; importDesc++) {
-		if (importDesc->Name >= imageSize)
-			break;
-
-		const char* dllName = (const char*)(localImage + importDesc->Name);
-
-		DWORD thunkRVA = importDesc->FirstThunk;
-		DWORD origThunkRVA = importDesc->OriginalFirstThunk;
-		if (thunkRVA == 0)
-			continue;
-
-		/* Read the actual IAT entries from the remote process */
-		auto* origThunk = origThunkRVA ? (IMAGE_THUNK_DATA*)(localImage + origThunkRVA) : nullptr;
-		ULONG_PTR iatAddr = (ULONG_PTR)hModule + thunkRVA;
-
-		for (DWORD idx = 0; ; idx++) {
-			/* Read actual IAT entry from remote process memory */
-			ULONG_PTR actualAddr = 0;
-			SIZE_T bytesRead = 0;
-			if (!ReadProcessMemory(hProcess, (LPCVOID)(iatAddr + idx * sizeof(ULONG_PTR)),
-				&actualAddr, sizeof(actualAddr), &bytesRead))
-				break;
-			if (actualAddr == 0)
-				break;
-
-			/* Get function name from OriginalFirstThunk (hint/name table) */
-			std::string funcName;
-			if (origThunk && origThunkRVA) {
-				ULONG_PTR origThunkOffset = origThunkRVA + idx * sizeof(IMAGE_THUNK_DATA);
-				if (origThunkOffset + sizeof(IMAGE_THUNK_DATA) <= imageSize) {
-					auto* ot = (IMAGE_THUNK_DATA*)(localImage + origThunkOffset);
-					if (!(ot->u1.Ordinal & IMAGE_ORDINAL_FLAG)) {
-						DWORD hintNameRVA = (DWORD)(ot->u1.AddressOfData);
-						if (hintNameRVA + sizeof(IMAGE_IMPORT_BY_NAME) < imageSize) {
-							auto* hint = (IMAGE_IMPORT_BY_NAME*)(localImage + hintNameRVA);
-							funcName = (const char*)hint->Name;
-						}
-					}
-					else {
-						char ordBuf[32];
-						sprintf_s(ordBuf, "Ordinal#%llu", (unsigned long long)(ot->u1.Ordinal & 0xFFFF));
-						funcName = ordBuf;
-					}
-				}
-			}
-			if (funcName.empty()) {
-				char ordBuf[32];
-				sprintf_s(ordBuf, "Entry#%u", idx);
-				funcName = ordBuf;
-			}
-
-			/* Check: does the actual address point into the expected DLL? */
-			std::string targetModule = ResolveModuleForAddress(hProcess, actualAddr);
-
-			/* Compare: the IAT entry should resolve to the imported DLL */
-			std::string expectedDll = dllName;
-			/* Normalize for comparison - strip .dll extension, lowercase */
-			std::string expectedLower = expectedDll;
-			std::transform(expectedLower.begin(), expectedLower.end(), expectedLower.begin(), ::tolower);
-			if (expectedLower.size() > 4 && expectedLower.substr(expectedLower.size() - 4) == ".dll")
-				expectedLower = expectedLower.substr(0, expectedLower.size() - 4);
-
-			std::string targetLower = targetModule;
-			std::transform(targetLower.begin(), targetLower.end(), targetLower.begin(), ::tolower);
-			if (targetLower.size() > 4 && targetLower.substr(targetLower.size() - 4) == ".dll")
-				targetLower = targetLower.substr(0, targetLower.size() - 4);
-
-			/*
-			 * Skip API set shims — these are virtual DLLs that always redirect legitimately.
-			 */
-			if (targetLower.find("api-ms-win-") == 0 || expectedLower.find("api-ms-win-") == 0)
-				continue;
-			if (targetLower.find("ext-ms-win-") == 0 || expectedLower.find("ext-ms-win-") == 0)
-				continue;
-
-			if (targetLower != expectedLower && !targetModule.empty()) {
-				/*
-				 * IAT points to a different module than expected.
-				 * Legitimate forwarding (advapi32->ntdll, user32->win32u, etc.)
-				 * always targets Microsoft-signed modules — skip those entirely.
-				 */
-				bool targetSigned = IsTargetMicrosoftSigned(hProcess, targetModule, sigCache);
-				if (targetSigned)
-					continue;
-
-				auto hook = std::make_shared<HookEntry>();
-				hook->Type = HookType::IAT;
-				hook->Module = moduleName;
-				hook->Function = std::string(dllName) + "!" + funcName;
-				hook->OriginalAddress = 0;
-				hook->HookedAddress = actualAddr;
-				hook->HookTarget = targetModule;
-				hook->Details = "IAT entry points to " + targetModule + " instead of " + dllName;
-				hook->Suspicious = true;
-				result.hooks.push_back(std::move(hook));
-				result.suspiciousCount++;
-			}
-		}
-	}
+    AnalysisPe::Image image;
+    if (!AnalysisPe::Parse(localImage, imageSize, image)) { result.complete = false; return; }
+    auto imports = image.Directories[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!imports.Size) return;
+    bool terminated = false;
+    for (size_t offset = 0; AnalysisPe::Range(imports.Size, offset, sizeof(IMAGE_IMPORT_DESCRIPTOR)); offset += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+        IMAGE_IMPORT_DESCRIPTOR desc{};
+        AnalysisPe::Read(localImage, imageSize, size_t(imports.VirtualAddress) + offset, desc);
+        if (!desc.Name && !desc.FirstThunk && !desc.OriginalFirstThunk) { terminated = true; break; }
+        auto dllName = AnalysisPe::String(localImage, imageSize, desc.Name);
+        if (!dllName || !desc.FirstThunk) { result.complete = false; return; }
+        size_t width = image.Is64 ? 8 : 4;
+        bool thunkTerminated = false;
+        for (size_t idx = 0; idx < imageSize / width; ++idx) {
+            size_t thunk = size_t(desc.FirstThunk) + idx * width;
+            if (!AnalysisPe::Range(imageSize, thunk, width)) { result.complete = false; break; }
+            ULONGLONG actual = 0, original = 0; SIZE_T read{};
+            if (!ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(reinterpret_cast<ULONG_PTR>(hModule) + thunk), &actual, width, &read) || read != width) { result.complete = false; break; }
+            if (!actual) { thunkTerminated = true; break; }
+            std::string function = "Entry#" + std::to_string(idx);
+            if (desc.OriginalFirstThunk) {
+                size_t originalOffset = size_t(desc.OriginalFirstThunk) + idx * width;
+                if (!AnalysisPe::Range(imageSize, originalOffset, width)) { result.complete = false; break; }
+                memcpy(&original, localImage + originalOffset, width);
+                ULONGLONG ordinalMask = image.Is64 ? IMAGE_ORDINAL_FLAG64 : IMAGE_ORDINAL_FLAG32;
+                if (original & ordinalMask) function = "Ordinal#" + std::to_string(original & 0xffff);
+                else {
+                    if (original > imageSize || !AnalysisPe::Range(imageSize, size_t(original), sizeof(WORD))) { result.complete = false; break; }
+                    auto name = AnalysisPe::String(localImage, imageSize, size_t(original) + sizeof(WORD));
+                    if (!name) { result.complete = false; break; }
+                    function = name;
+                }
+            }
+            auto target = ResolveModuleForAddress(hProcess, static_cast<ULONG_PTR>(actual));
+            if (target.empty()) { result.complete = false; continue; }
+            std::string expected = dllName, resolved = target;
+            for (auto text : { &expected, &resolved }) {
+                std::transform(text->begin(), text->end(), text->begin(), ::tolower);
+                if (text->size() > 4 && text->substr(text->size() - 4) == ".dll") text->resize(text->size() - 4);
+            }
+            if (expected.find("api-ms-win-") == 0 || expected.find("ext-ms-win-") == 0 || expected == resolved ||
+                IsTargetMicrosoftSigned(hProcess, target, sigCache)) continue;
+            auto hook = std::make_shared<HookEntry>();
+            hook->Type = HookType::IAT; hook->Module = moduleName; hook->Function = std::string(dllName) + "!" + function;
+            hook->HookedAddress = actual; hook->HookTarget = target;
+            hook->Details = "IAT entry points to " + target + " instead of " + dllName;
+            result.hooks.push_back(std::move(hook)); ++result.suspiciousCount;
+        }
+        if (!thunkTerminated) result.complete = false;
+    }
+    if (!terminated) result.complete = false;
 }
 
 void UserHooksView::ScanModuleEATStatic(HANDLE hProcess, HMODULE hModule, const std::string& moduleName,
 	BYTE* localImage, SIZE_T imageSize, ScanResult& result, SignatureCache& sigCache) {
 
-	auto* dos = (IMAGE_DOS_HEADER*)localImage;
-	auto* nt = (IMAGE_NT_HEADERS*)(localImage + dos->e_lfanew);
-
-	DWORD exportRVA = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
-	DWORD exportSize = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
-	if (exportRVA == 0 || exportSize == 0)
-		return;
-	if (exportRVA >= imageSize)
-		return;
-
-	auto* exportDir = (IMAGE_EXPORT_DIRECTORY*)(localImage + exportRVA);
-	if (exportDir->NumberOfFunctions == 0)
-		return;
-	if (exportDir->AddressOfFunctions >= imageSize)
-		return;
-
-	auto* diskFunctions = (DWORD*)(localImage + exportDir->AddressOfFunctions);
-	auto* diskNames = exportDir->AddressOfNames && exportDir->AddressOfNames < imageSize
-		? (DWORD*)(localImage + exportDir->AddressOfNames) : nullptr;
-	auto* diskOrdinals = exportDir->AddressOfNameOrdinals && exportDir->AddressOfNameOrdinals < imageSize
-		? (WORD*)(localImage + exportDir->AddressOfNameOrdinals) : nullptr;
+    AnalysisPe::Image image; AnalysisPe::Exports exports;
+    if (!AnalysisPe::Parse(localImage, imageSize, image) || !AnalysisPe::GetExports(localImage, imageSize, image, exports)) { result.complete = false; return; }
+    auto directory = image.Directories[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    DWORD exportRVA = directory.VirtualAddress, exportSize = directory.Size;
+    if (!exportSize || !exports.Directory.NumberOfFunctions) return;
+    auto* exportDir = &exports.Directory;
+    auto* diskFunctions = exports.Functions;
+    auto* diskNames = exports.Names;
+    auto* diskOrdinals = exports.Ordinals;
 
 	/* Read the actual EAT from the remote process */
 	DWORD eatSize = exportDir->NumberOfFunctions * sizeof(DWORD);
 	std::vector<DWORD> remoteFunctions(exportDir->NumberOfFunctions, 0);
 	SIZE_T bytesRead = 0;
 	ULONG_PTR remoteEatAddr = (ULONG_PTR)hModule + exportDir->AddressOfFunctions;
-	if (!ReadProcessMemory(hProcess, (LPCVOID)remoteEatAddr, remoteFunctions.data(), eatSize, &bytesRead))
-		return;
+	if (!ReadProcessMemory(hProcess, (LPCVOID)remoteEatAddr, remoteFunctions.data(), eatSize, &bytesRead) || bytesRead != eatSize) { result.complete = false; return; }
 
 	for (DWORD i = 0; i < exportDir->NumberOfFunctions; i++) {
 		DWORD diskRVA = diskFunctions[i];
@@ -568,27 +423,15 @@ void UserHooksView::ScanModuleEATStatic(HANDLE hProcess, HMODULE hModule, const 
 void UserHooksView::ScanModuleInlineStatic(HANDLE hProcess, HMODULE hModule, const std::string& moduleName,
 	BYTE* localImage, SIZE_T imageSize, ScanResult& result, SignatureCache& sigCache) {
 
-	auto* dos = (IMAGE_DOS_HEADER*)localImage;
-	auto* nt = (IMAGE_NT_HEADERS*)(localImage + dos->e_lfanew);
-
-	DWORD exportRVA = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
-	DWORD exportSize = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
-	if (exportRVA == 0 || exportSize == 0)
-		return;
-	if (exportRVA >= imageSize)
-		return;
-
-	auto* exportDir = (IMAGE_EXPORT_DIRECTORY*)(localImage + exportRVA);
-	if (exportDir->NumberOfFunctions == 0)
-		return;
-	if (exportDir->AddressOfFunctions >= imageSize)
-		return;
-
-	auto* diskFunctions = (DWORD*)(localImage + exportDir->AddressOfFunctions);
-	auto* diskNames = exportDir->AddressOfNames && exportDir->AddressOfNames < imageSize
-		? (DWORD*)(localImage + exportDir->AddressOfNames) : nullptr;
-	auto* diskOrdinals = exportDir->AddressOfNameOrdinals && exportDir->AddressOfNameOrdinals < imageSize
-		? (WORD*)(localImage + exportDir->AddressOfNameOrdinals) : nullptr;
+    AnalysisPe::Image image; AnalysisPe::Exports exports;
+    if (!AnalysisPe::Parse(localImage, imageSize, image) || !AnalysisPe::GetExports(localImage, imageSize, image, exports)) { result.complete = false; return; }
+    auto directory = image.Directories[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    DWORD exportRVA = directory.VirtualAddress, exportSize = directory.Size;
+    if (!exportSize || !exports.Directory.NumberOfFunctions) return;
+    auto* exportDir = &exports.Directory;
+    auto* diskFunctions = exports.Functions;
+    auto* diskNames = exports.Names;
+    auto* diskOrdinals = exports.Ordinals;
 
 	/* Check prologue of each exported function for JMP/CALL patches */
 	constexpr SIZE_T PROLOGUE_SIZE = 16; // check first 16 bytes
@@ -601,25 +444,22 @@ void UserHooksView::ScanModuleInlineStatic(HANDLE hProcess, HMODULE hModule, con
 		if (rva >= exportRVA && rva < exportRVA + exportSize)
 			continue;
 		/* Only exported code is meaningful for inline-hook checks. */
-		if (!IsExecutableRva(localImage, imageSize, rva))
+		if (!AnalysisPe::Executable(image, rva))
 			continue;
-		if (rva + PROLOGUE_SIZE > imageSize)
-			continue;
+		if (!AnalysisPe::Range(imageSize, rva, PROLOGUE_SIZE)) { result.complete = false; continue; }
 
 		/* Read prologue from remote process */
 		BYTE remoteBytes[PROLOGUE_SIZE]{};
 		SIZE_T bytesRead = 0;
 		ULONG_PTR funcAddr = (ULONG_PTR)hModule + rva;
-		if (!ReadProcessMemory(hProcess, (LPCVOID)funcAddr, remoteBytes, PROLOGUE_SIZE, &bytesRead))
-			continue;
-		if (bytesRead < PROLOGUE_SIZE)
-			continue;
+		if (!ReadProcessMemory(hProcess, (LPCVOID)funcAddr, remoteBytes, PROLOGUE_SIZE, &bytesRead) || bytesRead != PROLOGUE_SIZE) { result.complete = false; continue; }
 
 		BYTE* diskBytes = localImage + rva;
 
 		/* Compare prologues */
-		if (memcmp(diskBytes, remoteBytes, PROLOGUE_SIZE) == 0)
-			continue;
+		DWORD changes{};
+        if (!AnalysisPe::Differences(localImage, imageSize, rva, remoteBytes, PROLOGUE_SIZE, changes)) { result.complete = false; continue; }
+        if (!changes) continue;
 
 		/* Detect specific hook patterns */
 		bool isHook = false;
@@ -637,13 +477,14 @@ void UserHooksView::ScanModuleInlineStatic(HANDLE hProcess, HMODULE hModule, con
 		/* Pattern 2: FF 25 xx xx xx xx (JMP [rip+disp32]) */
 		else if (remoteBytes[0] == 0xFF && remoteBytes[1] == 0x25) {
 			int32_t disp = *(int32_t*)(remoteBytes + 2);
-			ULONG_PTR ptrAddr = funcAddr + 6 + disp;
-			ReadProcessMemory(hProcess, (LPCVOID)ptrAddr, &hookTarget, sizeof(hookTarget), &bytesRead);
+			ULONG_PTR ptrAddr = image.Is64 ? funcAddr + 6 + disp : static_cast<DWORD>(disp);
+            SIZE_T width = image.Is64 ? 8 : 4;
+            if (!ReadProcessMemory(hProcess, (LPCVOID)ptrAddr, &hookTarget, width, &bytesRead) || bytesRead != width) { result.complete = false; continue; }
 			isHook = true;
 			hookDetail = "JMP [rip+disp32] (0xFF25) at prologue";
 		}
 		/* Pattern 3: 48 B8 xx...xx FF E0 (mov rax, imm64; jmp rax) */
-		else if (remoteBytes[0] == 0x48 && remoteBytes[1] == 0xB8 &&
+		else if (image.Is64 && remoteBytes[0] == 0x48 && remoteBytes[1] == 0xB8 &&
 			remoteBytes[10] == 0xFF && remoteBytes[11] == 0xE0) {
 			hookTarget = *(ULONG_PTR*)(remoteBytes + 2);
 			isHook = true;
@@ -656,7 +497,7 @@ void UserHooksView::ScanModuleInlineStatic(HANDLE hProcess, HMODULE hModule, con
 			hookDetail = "PUSH imm32; RET at prologue";
 		}
 		/* Generic: bytes differ, but there is no clear entry trampoline. */
-		else if (memcmp(diskBytes, remoteBytes, 8) != 0) {
+		else if (changes != 0) {
 			isPatchedPrologue = true;
 			hookDetail = "Prologue bytes modified (no direct jump pattern)";
 			char hexDisk[48]{}, hexRemote[48]{};
@@ -708,7 +549,7 @@ void UserHooksView::ScanModuleInlineStatic(HANDLE hProcess, HMODULE hModule, con
 			hook->Details = hookDetail;
 		hook->ByteCount = static_cast<unsigned int>(PROLOGUE_SIZE);
 		memcpy(hook->Bytes, remoteBytes, PROLOGUE_SIZE);
-		hook->Disassembly = DisassembleBytes(remoteBytes, static_cast<unsigned int>(PROLOGUE_SIZE), funcAddr);
+		hook->Disassembly = DisassembleBytes(remoteBytes, static_cast<unsigned int>(PROLOGUE_SIZE), funcAddr, image.Is64);
 		hook->Disassembly = AnnotateDisassemblyTarget(hook->Disassembly, hookTarget, targetModule);
 		if (hook->Disassembly.empty())
 			hook->Disassembly = "Unable to disassemble bytes\nbytes: " + FormatBytes(remoteBytes, static_cast<unsigned int>(PROLOGUE_SIZE));
@@ -745,44 +586,51 @@ UserHooksView::ScanResult UserHooksView::ScanProcessAsync(DWORD pid) {
 		return result;
 	}
 
+	wil::unique_handle processOwner(hProcess);
 	HMODULE modules[1024];
 	DWORD cbNeeded = 0;
 	if (!EnumProcessModulesEx(hProcess, modules, sizeof(modules), &cbNeeded, LIST_MODULES_ALL)) {
 		result.status = "Failed to enumerate modules";
-		CloseHandle(hProcess);
 		return result;
 	}
 
-	DWORD moduleCount = cbNeeded / sizeof(HMODULE);
+	DWORD moduleCount = (std::min)(cbNeeded / DWORD(sizeof(HMODULE)), DWORD(_countof(modules)));
+    bool complete = cbNeeded <= sizeof(modules) && moduleCount > 0;
+    result.complete = true;
+    DWORD checked = 0;
 	SignatureCache sigCache;
 
 	for (DWORD i = 0; i < moduleCount; i++) {
 		char modName[MAX_PATH]{};
-		if (!GetModuleBaseNameA(hProcess, modules[i], modName, MAX_PATH))
-			continue;
+		if (!GetModuleBaseNameA(hProcess, modules[i], modName, MAX_PATH)) { complete = false; continue; }
 
 		SIZE_T diskImageSize = 0;
 		BYTE* diskImage = LoadDiskImage(hProcess, modules[i], diskImageSize);
 		if (!diskImage) {
+            complete = false;
 			continue;
 		}
 
-		ScanModuleIATStatic(hProcess, modules[i], modName, diskImage, diskImageSize, result, sigCache);
+		wil::unique_virtualalloc_ptr<BYTE> diskOwner(diskImage);
+        ++checked;
+        ScanModuleIATStatic(hProcess, modules[i], modName, diskImage, diskImageSize, result, sigCache);
 		ScanModuleEATStatic(hProcess, modules[i], modName, diskImage, diskImageSize, result, sigCache);
 		ScanModuleInlineStatic(hProcess, modules[i], modName, diskImage, diskImageSize, result, sigCache);
 
-		VirtualFree(diskImage, 0, MEM_RELEASE);
 	}
 
-	CloseHandle(hProcess);
 
 	char buf[128];
 	sprintf_s(buf, "Scanned %u modules in PID %u: %d hooks found", moduleCount, pid, result.suspiciousCount);
 	result.status = buf;
+    result.complete = result.complete && complete && checked > 0;
+    if (!result.complete) result.status += " (partial/unavailable evidence)";
 	return result;
 }
 
 void UserHooksView::ScanProcess(DWORD pid) {
+    if (_scanning || _scanFuture.valid()) return;
+    _scanGeneration = _generation;
 	_hooks.clear();
 	_suspiciousCount = 0;
 	_selectedHook = nullptr;
@@ -799,7 +647,9 @@ void UserHooksView::ScanProcess(DWORD pid) {
 }
 
 void UserHooksView::RefreshNow() {
-	if (_targetPid > 0 && !_scanning)
+    if (_scanning) { _refreshRequested = true; return; }
+    _refreshRequested = false;
+	if (_targetPid > 0)
 		ScanProcess(_targetPid);
 }
 
@@ -824,19 +674,26 @@ void UserHooksView::DoSort(int col, bool asc) {
 	});
 }
 
-void UserHooksView::BuildWindow() {
-	// Poll async scan result
-	if (_scanning && _scanFuture.valid() &&
-		_scanFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		auto result = _scanFuture.get();
-		_hooks = std::move(result.hooks);
-		_suspiciousCount = result.suspiciousCount;
-		_scanStatus = result.status;
-		_scanning = false;
-		_scanned = true;
-		LoggerView::AddLog(LoggerView::UserModeLog, "User Hooks: %s", _scanStatus.c_str());
-	}
+void UserHooksView::PollAsyncResults() {
+    if (!_scanning) return;
+    if (_scanFuture.valid() && _scanFuture.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+    _scanning = false;
+    try {
+        auto result = _scanFuture.get();
+        if (_scanGeneration == _generation) {
+            _hooks = std::move(result.hooks); _suspiciousCount = result.suspiciousCount;
+            _scanStatus = std::move(result.status); _complete = result.complete; _scanned = true;
+        }
+    } catch (...) {
+        if (_scanGeneration == _generation) {
+            _scanStatus = "Scan failed: evidence unavailable"; _complete = false; _scanned = false;
+        }
+    }
+    if (_refreshRequested) RefreshNow();
+}
 
+void UserHooksView::BuildWindow() {
+    PollAsyncResults();
 	BuildToolBar();
 	BuildTable();
 	BuildDetailsPanel();
@@ -867,8 +724,9 @@ void UserHooksView::BuildToolBar() {
 		SameLine();
 		if (_suspiciousCount > 0)
 			TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "%d hooks detected!", _suspiciousCount);
-		else
-			TextColored(ImVec4(0.0f, 1.0f, 0.4f, 1.0f), "Clean - no hooks found");
+		else if (_complete)
+			TextColored(ImVec4(0.0f, 1.0f, 0.4f, 1.0f), "No hooks found in checked evidence");
+        else TextDisabled("Incomplete scan - evidence unavailable");
 	}
 
 	if (!_scanStatus.empty() && !_scanning) {
@@ -882,7 +740,7 @@ void UserHooksView::BuildToolBar() {
 void UserHooksView::BuildTable() {
 	if (!_scanned || _hooks.empty()) {
 		if (_scanned && _hooks.empty())
-			Text("No hooks detected in PID %u.", _targetPid);
+			Text("No findings returned for PID %u. See scan coverage status.", _targetPid);
 		return;
 	}
 
@@ -891,7 +749,7 @@ void UserHooksView::BuildTable() {
 
 	if (BeginTable("userHooksTable", 6,
 		ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
-		ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders,
 		ImVec2(0.0f, tableHeight))) {
 

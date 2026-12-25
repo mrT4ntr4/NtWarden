@@ -26,6 +26,7 @@ namespace WinSys {
 		ConnectionVec _newConnections;
 		ConnectionVec _closedConnections;
 		ConnectionMap _connectionMap;
+		bool _hasSnapshot{false};
 	};
 }
 

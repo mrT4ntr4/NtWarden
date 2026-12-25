@@ -3,11 +3,14 @@
 #include <string>
 #include <vector>
 #include <future>
+#include "TargetToken.h"
 
 class KernelHooksView {
 public:
 	void BuildWindow();
 	void RefreshNow();
+	void ResetForTargetChange();
+	void PollAsyncResults();
 
 private:
 	struct HookEntry {
@@ -25,12 +28,12 @@ private:
 	};
 
 	void Refresh();
-	static ScanResult RefreshAsync();
+	static TargetResult<ScanResult> RefreshAsync(TargetToken target);
 
 	bool _loaded{ false };
 	bool _loading{ false };
 	bool _loadFailed{ false };
 	std::vector<HookEntry> _entries;
 	int _suspiciousCount{ 0 };
-	std::future<ScanResult> _scanFuture;
+	std::future<TargetResult<ScanResult>> _scanFuture;
 };
