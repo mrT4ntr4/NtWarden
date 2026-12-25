@@ -11,7 +11,7 @@
 #pragma comment(lib, "FltLib.lib")
 
 ImGuiTableFlags MiniFilterView::table_flags =
-	ImGuiTableFlags_ScrollX |
+	ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths |
 	ImGuiTableFlags_ScrollY |
 	ImGuiTableFlags_BordersV |
 	ImGuiTableFlags_BordersOuterH |
@@ -235,7 +235,7 @@ void MiniFilterView::BuildWindow() {
 	float filterTableHeight = TEXT_BASE_HEIGHT * 14;
 	if (ImGui::BeginTable("MiniFiltersTable", 4, table_flags, ImVec2(0.0f, filterTableHeight))) {
 		ImGui::TableSetupScrollFreeze(0, 1);
-		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("Altitude", ImGuiTableColumnFlags_WidthFixed, 100.0f);
 		ImGui::TableSetupColumn("Instances", ImGuiTableColumnFlags_WidthFixed, 80.0f);
 		ImGui::TableSetupColumn("Frame", ImGuiTableColumnFlags_WidthFixed, 60.0f);
@@ -285,8 +285,8 @@ void MiniFilterView::BuildWindow() {
 
 		if (ImGui::BeginTable("FilterInstancesTable", 2, table_flags, ImVec2(0.0f, TEXT_BASE_HEIGHT * 8))) {
 			ImGui::TableSetupScrollFreeze(0, 1);
-			ImGui::TableSetupColumn("Instance Name", ImGuiTableColumnFlags_WidthStretch);
-			ImGui::TableSetupColumn("Volume", ImGuiTableColumnFlags_WidthStretch);
+			ImGui::TableSetupColumn("Instance Name", ImGuiTableColumnFlags_WidthFixed);
+			ImGui::TableSetupColumn("Volume", ImGuiTableColumnFlags_WidthFixed);
 			ImGui::TableHeadersRow();
 
 			for (int i = 0; i < (int)_instances.size(); i++) {

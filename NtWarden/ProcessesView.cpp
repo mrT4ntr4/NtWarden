@@ -501,7 +501,8 @@ void ProcessesView::BuildTable() {
 
 	//(ImVec2(size.x, size.y / 2));
 	if (BeginTable("procTable", 12, ImGuiTableFlags_BordersV * 0 | ImGuiTableFlags_Sortable |
-		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable | 0 * ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable | ImGuiTableFlags_ScrollX |
+		ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SmoothWheelY |
 		ImGuiTableFlags_RowBg | ImGuiTableFlags_Hideable | ImGuiTableFlags_NoSavedSettings)) {
 		TableSetupScrollFreeze(2, 1);
 		TableSetupColumn("Name", ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_NoReorder);
@@ -534,21 +535,9 @@ void ProcessesView::BuildTable() {
 			specs->SpecsDirty = false;
 		}
 		auto indices=BuildVisibleIndices();
-		auto count=static_cast<int>(indices.size());
-
-		USES_CONVERSION;
 		ImGuiListClipper clipper;
-
-		count = static_cast<int>(indices.size());
-		clipper.Begin(count);
-		auto special = false;
-		static char buffer[64];
+		clipper.Begin(static_cast<int>(indices.size()));
 		CStringA str;
-
-		int popCount = 3;
-		static bool selected = false;
-
-		auto orgBackColor = GetStyle().Colors[ImGuiCol_TableRowBg];
 
 		if (_killFailed) {
 			if (MessageBoxResult::StillOpen != SimpleMessageBox::ShowModal("Kill Process", "Failed to kill process!"))
@@ -560,10 +549,6 @@ void ProcessesView::BuildTable() {
 				int i = indices[j];
 				auto& p = _processes[i];
 				auto* px = remote ? nullptr : &GetProcessInfoEx(p.get());
-				if (px && px->Filtered) {
-					clipper.ItemsCount--;
-					continue;
-				}
 				TableNextRow();
 				if (px) {
 					auto [rowColor, textColor] = px->GetColors();
@@ -645,8 +630,6 @@ void ProcessesView::BuildTable() {
 					}
 					EndPopup();
 				}
-
-				::StringCchPrintfA(buffer, sizeof(buffer), "##%d", i);
 
 				TableSetColumnIndex(1);
 				Text("%6u (0x%05X)", p->Id, p->Id);
@@ -975,6 +958,7 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 
 			// ---- Memory tab ----
 			if (BeginTabItem("Memory")) {
+				BeginChild("##ProcessMemoryContent");
 				props->RefreshMemoryRegions();
 				auto const& regions = props->GetMemoryRegions();
 				auto mapStats = ComputeAddressMapStats(regions);
@@ -1033,6 +1017,7 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 
 					EndTable();
 				}
+				EndChild();
 				EndTabItem();
 			}
 
@@ -1063,7 +1048,7 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 				Separator();
 				TextDisabled("Green = disk-backed, red = missing on disk, amber = app-local DLL with a common system DLL name");
 
-				if (BeginTable("##Dlls", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
+				if (BeginTable("##Dlls", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
 					TableSetupColumn("Module", ImGuiTableColumnFlags_WidthFixed, 180.0f);
 					TableSetupColumn("Base", ImGuiTableColumnFlags_WidthFixed, 120.0f);
 					TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 90.0f);
@@ -1119,6 +1104,10 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 				if (props->IsHandleRefreshPending()) {
 					TextColored(ImVec4(1.0f, 1.0f, 0.0f, 1.0f), "Enumerating handles...");
 				}
+				else if (!props->HasCollectedHandles()) {
+					TextDisabled("%s", props->HandleRefreshFailed() ?
+						"Handle collection failed." : "Handles have not been collected.");
+				}
 				else {
 					const auto& handles = props->GetHandles();
 
@@ -1150,13 +1139,13 @@ void ProcessesView::BuildPropertiesWindow(ProcessProperties* props) {
 					}
 
 					if (BeginTable("##ProcHandles", 6,
-						ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+						ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 						ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable)) {
 						TableSetupScrollFreeze(0, 1);
 						TableSetupColumn("Handle", ImGuiTableColumnFlags_WidthFixed, 70);
 						TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 100);
 						TableSetupColumn("Access", ImGuiTableColumnFlags_WidthFixed, 220);
-						TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+						TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed);
 						TableSetupColumn("Security", ImGuiTableColumnFlags_WidthFixed, 280);
 						TableSetupColumn("Object", ImGuiTableColumnFlags_WidthFixed, 130);
 						TableHeadersRow();

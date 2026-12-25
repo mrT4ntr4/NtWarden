@@ -1,6 +1,0 @@
-<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
- <PropertyGroup>
-  <OutDir>$(MSBuildThisFileDirectory)out\components\</OutDir>
-  <IntDir>$(MSBuildThisFileDirectory)obj\components\$(MSBuildProjectName)\</IntDir>
- </PropertyGroup>
-</Project>

@@ -130,8 +130,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
 		const bool drawMain=RenderPolicy::SubmitMain(mainVisible,g_SwapChainOccluded);
 		const bool anyVisible=RenderPolicy::AnyVisible(drawMain,overlayVisible);
 		auto& settings=g.GetSettings();
-		const auto nextFrame=frames.Deadline(settings.VmMode,frames.Active(now,frameActive));
-		if(!frames.Due(now,settings.VmMode,frameActive) || !anyVisible) {
+		const bool animated=frameActive || (drawMain && settings.ShowPet);
+		const auto nextFrame=frames.Deadline(frames.Active(now,animated));
+		if(!frames.Due(now,animated) || !anyVisible) {
 			auto milliseconds=std::chrono::duration_cast<std::chrono::milliseconds>(nextFrame-now).count();
 			DWORD timeout=anyVisible ? static_cast<DWORD>((std::max)(1ll,(std::min)(50ll,milliseconds))) : 50;
 			auto wake=UiWakeEvent();
@@ -140,7 +141,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
 			continue;
 		}
 		// Menu changes apply together at the next frame boundary.
-		const bool extraViewports=!settings.VmMode && settings.ExtraViewports;
+		const bool extraViewports=settings.ExtraViewports;
 		const bool viewports=g.GetTabManager().IsPerformanceOverlayEnabled() || extraViewports;
 		if(viewports) io.ConfigFlags|=ImGuiConfigFlags_ViewportsEnable;
 		else io.ConfigFlags&=~ImGuiConfigFlags_ViewportsEnable;
@@ -165,7 +166,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPTSTR, int)
 		ImGui::NewFrame();
 
 		Globals::Get().GetTabManager().BuildTabs();
-		if(drawMain && settings.ShowPet && !settings.VmMode) PixelOwl::Render();
+		if(drawMain && settings.ShowPet) PixelOwl::Render();
 		frameActive=ImGui::IsAnyItemActive() || ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId);
 		if(!extraViewports) {
 			auto& context=*ImGui::GetCurrentContext();

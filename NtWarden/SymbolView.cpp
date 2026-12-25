@@ -374,12 +374,12 @@ void SymbolView::BuildSymbolsTable(SymbolTag filterTag, bool typesOnly) {
 
 	if (ImGui::BeginTable("##SymbolsTable", 4,
 		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
-		ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit)) {
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit)) {
 		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_DefaultSort, 130);
 		ImGui::TableSetupColumn("Size", 0, 70);
 		ImGui::TableSetupColumn("Tag", 0, 100);
-		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableHeadersRow();
 
 		ImGuiListClipper clipper;
@@ -465,12 +465,12 @@ void SymbolView::BuildTypeBrowser() {
 
 	if (ImGui::BeginTable("##TypeMembers", 4,
 		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
-		ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit)) {
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit)) {
 		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableSetupColumn("Offset", 0, 90);
 		ImGui::TableSetupColumn("Size", 0, 80);
 		ImGui::TableSetupColumn("Field Type", 0, 180);
-		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableHeadersRow();
 
 		for (const auto* member : filteredMembers) {

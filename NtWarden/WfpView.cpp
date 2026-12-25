@@ -7,7 +7,7 @@
 #include "Utils.h"
 
 static ImGuiTableFlags table_flags =
-	ImGuiTableFlags_ScrollX |
+	ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths |
 	ImGuiTableFlags_ScrollY |
 	ImGuiTableFlags_BordersV |
 	ImGuiTableFlags_BordersOuterH |
@@ -111,11 +111,11 @@ void WfpView::BuildFiltersTab() {
 	if (ImGui::BeginTable("WfpFiltersTable", 6, table_flags, ImVec2(0.0f, TEXT_BASE_HEIGHT * 20))) {
 		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableSetupColumn("Filter ID", ImGuiTableColumnFlags_WidthFixed, 100.0f);
-		ImGui::TableSetupColumn("Display Name", ImGuiTableColumnFlags_WidthStretch);
-		ImGui::TableSetupColumn("Layer", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Display Name", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Layer", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 220.0f);
 		ImGui::TableSetupColumn("Flags", ImGuiTableColumnFlags_WidthFixed, 80.0f);
-		ImGui::TableSetupColumn("Provider", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Provider", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableHeadersRow();
 
 		ImGuiListClipper clipper;
@@ -175,14 +175,14 @@ void WfpView::BuildCalloutsTab() {
 
 	if (ImGui::BeginTable("WfpCalloutsTable", 8, table_flags, ImVec2(0.0f, TEXT_BASE_HEIGHT * 20))) {
 		ImGui::TableSetupScrollFreeze(0, 1);
-		ImGui::TableSetupColumn("Callout ID", ImGuiTableColumnFlags_WidthFixed, 100.0f);
-		ImGui::TableSetupColumn("Display Name", ImGuiTableColumnFlags_WidthStretch);
-		ImGui::TableSetupColumn("Layer", ImGuiTableColumnFlags_WidthStretch);
-		ImGui::TableSetupColumn("Classify Fn", ImGuiTableColumnFlags_WidthFixed, 160.0f);
-		ImGui::TableSetupColumn("Notify Fn", ImGuiTableColumnFlags_WidthFixed, 160.0f);
-		ImGui::TableSetupColumn("Flow Delete Fn", ImGuiTableColumnFlags_WidthFixed, 160.0f);
-		ImGui::TableSetupColumn("Flags", ImGuiTableColumnFlags_WidthFixed, 80.0f);
-		ImGui::TableSetupColumn("Provider", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Callout ID", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Display Name", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Layer", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Classify Fn", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Notify Fn", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Flow Delete Fn", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Flags", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Provider", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableHeadersRow();
 
 		ImGuiListClipper clipper;

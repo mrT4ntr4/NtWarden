@@ -106,7 +106,8 @@ void CiPolicyView::BuildCiPolicyPanel() {
 		{ "CODEINTEGRITY_OPTION_HVCI_IUM_ENABLED",   0x800, "IUM (Isolated User Mode)",         true },
 	};
 
-	if (BeginTable("ciFlagsTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY)) {
+	if (BeginTable("ciFlagsTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg |
+		ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("Flag");
 		TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, 60.0f);

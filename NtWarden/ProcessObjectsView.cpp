@@ -362,7 +362,7 @@ void ProcessObjectsView::BuildTable() {
 
 	if (BeginTable("procObjTable", numCols,
 		ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
-		ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_RowBg | ImGuiTableFlags_Hideable | ImGuiTableFlags_NoSavedSettings)) {
 
 		TableSetupScrollFreeze(2, 1);
@@ -659,7 +659,7 @@ void ProcessObjectsView::BuildCrossCheckPanel() {
 
 	if (BeginTable("crossCheckTable", 4,
 		ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable |
-		ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders)) {
 
 		TableSetupScrollFreeze(1, 1);

@@ -200,10 +200,10 @@ TargetResult<ETWView::Snapshot> ETWView::Collect(TargetToken target) {
 void ETWView::BuildSessionsTable() {
 	auto filter = GetFilterTextLower();
 	if (BeginTable("etwSessionsTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
-		ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
 		ImGuiTableFlags_Hideable | ImGuiTableFlags_NoSavedSettings)) {
 		TableSetupScrollFreeze(1, 1);
-		TableSetupColumn("Name");
+		TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 385.0f);
 		TableSetupColumn("Buffer Size (MB)");
 		TableSetupColumn("Buffers Written");
 		TableSetupColumn("Events Lost");
@@ -238,11 +238,11 @@ void ETWView::BuildSessionsTable() {
 void ETWView::BuildProvidersTable() {
 	auto filter = GetFilterTextLower();
 	if (BeginTable("etwProvidersTable", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
-		ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
 		ImGuiTableFlags_Hideable | ImGuiTableFlags_NoSavedSettings)) {
 		TableSetupScrollFreeze(1, 1);
-		TableSetupColumn("Name");
-		TableSetupColumn("Guid");
+		TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 470.0f);
+		TableSetupColumn("Guid", ImGuiTableColumnFlags_WidthFixed, 310.0f);
 		TableHeadersRow();
 
 		for (const auto& provider : _providers) {

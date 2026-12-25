@@ -7,6 +7,7 @@
 #include <TlHelp32.h>
 #include <Psapi.h>
 #include <winternl.h>
+#include "../WinSys/CpuTiming.h"
 #include <intrin.h>
 #include <capstone/capstone.h>
 #include "NativeSystem.h"
@@ -291,7 +292,7 @@ void ProcessSecurityView::BuildUnbackedMemTable() {
 	else if (_targetPid > 0)
 		TextDisabled("No findings returned. Coverage may be unavailable or incomplete.");
 
-	if (BeginTable("unbackedMemTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
+	if (BeginTable("unbackedMemTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("Base Address", ImGuiTableColumnFlags_WidthFixed, 140.0f);
 		TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 100.0f);
@@ -441,7 +442,7 @@ void ProcessSecurityView::BuildModuleStompingTable() {
 	else if (_targetPid > 0)
 		TextDisabled("No findings returned. Coverage may be unavailable or incomplete.");
 
-	if (BeginTable("stompingTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
+	if (BeginTable("stompingTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("Module");
 		TableSetupColumn("Section", ImGuiTableColumnFlags_WidthFixed, 80.0f);
@@ -589,7 +590,7 @@ void ProcessSecurityView::BuildDirectSyscallTable() {
 	else if (_targetPid > 0)
 		TextDisabled("No findings returned. Coverage may be unavailable or incomplete.");
 
-	if (BeginTable("directSyscallTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
+	if (BeginTable("directSyscallTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 140.0f);
 		TableSetupColumn("Module");
@@ -757,7 +758,7 @@ void ProcessSecurityView::BuildSyscallStubTable() {
 		TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%d patched syscall stub(s)!", patchedCount);
 	else TextDisabled("Review per-stub evidence below; unavailable reads are not clean results.");
 
-	if (BeginTable("stubTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
+	if (BeginTable("stubTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("Function");
 		TableSetupColumn("SSN", ImGuiTableColumnFlags_WidthFixed, 60.0f);
@@ -991,7 +992,7 @@ void ProcessSecurityView::BuildDebugObjectTable() {
 		TextDisabled("No findings returned. Coverage may be unavailable or incomplete.");
 	Separator();
 
-	if (BeginTable("debugObjTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
+	if (BeginTable("debugObjTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("PID", ImGuiTableColumnFlags_WidthFixed, 60.0f);
 		TableSetupColumn("Image Name");
@@ -1030,22 +1031,9 @@ void ProcessSecurityView::ScanHypervisor() {
 		_hypervisorInfo.VendorId = vendor;
 	}
 
-	// Timing-based detection: measure RDTSC around CPUID
-	constexpr int iterations = 100;
-	unsigned long long totalRdtsc = 0, totalCpuid = 0;
-	for (int i = 0; i < iterations; i++) {
-		unsigned long long start = __rdtsc();
-		unsigned long long end = __rdtsc();
-		totalRdtsc += (end - start);
-
-		start = __rdtsc();
-		__cpuid(cpuInfo, 0);
-		end = __rdtsc();
-		totalCpuid += (end - start);
-	}
-	_hypervisorInfo.AvgRdtscCycles = totalRdtsc / iterations;
-	_hypervisorInfo.AvgCpuidCycles = totalCpuid / iterations;
-	_hypervisorInfo.TimingAnomaly = (_hypervisorInfo.AvgCpuidCycles > 500); // Typical bare metal is ~100-200 cycles
+	_hypervisorInfo.AvgRdtscCycles = CpuTiming::MeasureAverage(100, [] {});
+	_hypervisorInfo.AvgCpuidCycles = CpuTiming::MeasureAverage(100, [&] { __cpuid(cpuInfo, 0); });
+	_hypervisorInfo.TimingAnomaly = _hypervisorInfo.AvgRdtscCycles != 0 && _hypervisorInfo.AvgCpuidCycles > 500;
 	_hypervisorInfo.Scanned = true;
 }
 
@@ -1061,13 +1049,17 @@ void ProcessSecurityView::BuildHypervisorPanel() {
 
 	Separator();
 	Text("Timing Analysis:");
+	if (!_hypervisorInfo.AvgRdtscCycles || !_hypervisorInfo.AvgCpuidCycles) {
+		TextDisabled("Timing unavailable: too few valid samples.");
+		return;
+	}
 	Text("  Avg RDTSC-RDTSC: %llu cycles", _hypervisorInfo.AvgRdtscCycles);
 	Text("  Avg CPUID cycles: %llu cycles", _hypervisorInfo.AvgCpuidCycles);
 
 	if (_hypervisorInfo.TimingAnomaly)
-		TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f), "Timing anomaly detected: CPUID takes >500 cycles (possible VM interception)");
+		TextColored(ImVec4(1.0f, 0.6f, 0.0f, 1.0f), "Average CPUID timing exceeded 500 cycles.");
 	else
-		TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "No significant timing anomaly.");
+		TextUnformatted("Average CPUID timing was within the threshold.");
 
 	Separator();
 	TextDisabled("Note: Timing thresholds are heuristic. Results may vary by CPU.");

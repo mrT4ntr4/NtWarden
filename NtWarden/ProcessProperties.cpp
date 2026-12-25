@@ -467,7 +467,8 @@ void ProcessProperties::RefreshHandles() {
 	if (_handleRefreshPending && _handleFuture.valid() &&
 		_handleFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
 		auto result = ConsumeViewResult(_handleFuture, "Process handles");
-		if (_valid && result.CanPublish()) _handles = std::move(result.Value);
+		_handleRefreshSucceeded = _valid && result.CanPublish();
+		if (_handleRefreshSucceeded) _handles = std::move(result.Value);
 		_handleRefreshPending = false;
 		_lastHandleRefreshTick = ::GetTickCount64();
 	}

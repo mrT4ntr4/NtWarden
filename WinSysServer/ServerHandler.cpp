@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "ServerHandler.h"
 #include <stdio.h>
+#include "../WinSys/CpuTiming.h"
 #include <intrin.h>
 #include <iphlpapi.h>
 #include <pdh.h>
@@ -2030,17 +2031,7 @@ void ServerHandler::HandleCiPolicy(SOCKET sock) {
 
 void ServerHandler::HandleHypervisorHooks(SOCKET sock) {
 	std::vector<HypervisorHookEntryNet> entries;
-	int cpuInfo[4]{};
-
-	// Baseline rdtsc
-	unsigned long long baselineTotal = 0;
-	for (int i = 0; i < 1000; i++) {
-		unsigned long long s = __rdtsc();
-		unsigned long long e = __rdtsc();
-		baselineTotal += (e - s);
-	}
-	unsigned long long baselineCycles = baselineTotal / 1000;
-
+	const auto baselineCycles = CpuTiming::MeasureAverage(1000, [] {});
 	struct { int leaf; const char* name; unsigned long long threshold; } leaves[] = {
 		{ 0,          "CPUID (leaf 0)",          1000 },
 		{ 1,          "CPUID (leaf 1)",          1000 },
@@ -2049,18 +2040,15 @@ void ServerHandler::HandleHypervisorHooks(SOCKET sock) {
 	};
 
 	for (auto& l : leaves) {
-		unsigned long long total = 0;
-		for (int i = 0; i < 1000; i++) {
-			unsigned long long s = __rdtsc();
-			__cpuid(cpuInfo, l.leaf);
-			unsigned long long e = __rdtsc();
-			total += (e - s);
-		}
+		const auto cycles = CpuTiming::MeasureAverage(1000, [&] {
+			int registers[4];
+			__cpuid(registers, l.leaf);
+		});
 		HypervisorHookEntryNet entry{};
 		strncpy_s(entry.FunctionName, sizeof(entry.FunctionName), l.name, _TRUNCATE);
-		entry.AvgCycles = total / 1000;
+		entry.AvgCycles = cycles;
 		entry.BaselineCycles = baselineCycles;
-		entry.TimingAnomaly = (entry.AvgCycles > l.threshold) ? 1 : 0;
+		entry.TimingAnomaly = (baselineCycles != 0 && cycles > l.threshold) ? 1 : 0;
 		entries.push_back(entry);
 	}
 

@@ -148,7 +148,7 @@ void GdtIdtView::BuildGdtTab() {
 	ImGui::Separator();
 
 	if (ImGui::BeginTable("##GdtTable", 8,
-		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable)) {
 
 		ImGui::TableSetupScrollFreeze(0, 1);
@@ -218,7 +218,7 @@ void GdtIdtView::BuildIdtTab() {
 	ImGui::Separator();
 
 	if (ImGui::BeginTable("##IdtTable", 7,
-		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable)) {
 
 		ImGui::TableSetupScrollFreeze(0, 1);

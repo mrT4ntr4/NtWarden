@@ -206,15 +206,25 @@ void IPCView::BuildRpcTable() {
 
 	auto filter = GetFilterTextLower();
 	if (BeginTable("ipcRpcTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
-		ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
 		ImGuiTableFlags_Hideable | ImGuiTableFlags_NoSavedSettings)) {
 		TableSetupScrollFreeze(1, 1);
-		TableSetupColumn("Interface");
-		TableSetupColumn("Version", ImGuiTableColumnFlags_WidthFixed, 90.0f);
+		TableSetupColumn("Interface", ImGuiTableColumnFlags_WidthFixed, CalcTextSize("{00000000-0000-0000-0000-000000000000}").x);
+		TableSetupColumn("Version");
 		TableSetupColumn("Binding");
 		TableSetupColumn("Annotation");
 		TableHeadersRow();
 
+		const auto drawCell = [](const std::wstring& value) {
+			const float available = GetContentRegionAvail().x;
+			Text("%ws", value.c_str());
+			if (GetItemRectSize().x > available && IsItemHovered(ImGuiHoveredFlags_DelayShort) && BeginTooltip()) {
+				PushTextWrapPos(GetFontSize() * 45.0f);
+				Text("%ws", value.c_str());
+				PopTextWrapPos();
+				EndTooltip();
+			}
+		};
 		for (const auto& item : _rpcEndpoints) {
 			CStringW version;
 			version.Format(L"%u.%u", item.MajorVersion, item.MinorVersion);
@@ -228,13 +238,13 @@ void IPCView::BuildRpcTable() {
 
 			TableNextRow();
 			TableSetColumnIndex(0);
-			Text("%ws", item.InterfaceId.c_str());
+			drawCell(item.InterfaceId);
 			TableSetColumnIndex(1);
 			Text("%ws", versionText.c_str());
 			TableSetColumnIndex(2);
-			Text("%ws", item.Binding.c_str());
+			drawCell(item.Binding);
 			TableSetColumnIndex(3);
-			Text("%ws", item.Annotation.c_str());
+			drawCell(item.Annotation);
 		}
 
 		EndTable();

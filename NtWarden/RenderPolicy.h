@@ -22,15 +22,15 @@ private:
 };
 namespace RenderPolicy {
  inline bool IsInteractionMessage(UINT message) { return (message>=WM_MOUSEFIRST && message<=WM_MOUSELAST) || (message>=WM_KEYFIRST && message<=WM_KEYLAST) || message==WM_INPUT; }
- inline std::chrono::microseconds FrameInterval(bool vm, bool active) { return vm ? (active ? std::chrono::microseconds(33333) : std::chrono::microseconds(200000)) : std::chrono::microseconds(16667); }
+ inline std::chrono::microseconds FrameInterval(bool active) { return active ? std::chrono::microseconds(16667) : std::chrono::microseconds(200000); }
  // Extracted from the main loop: wake handling and frame deadlines are tested together.
  class FrameSchedule {
  public:
   using Clock=UiDeadline::Clock;
   void NotifyWake(Clock::time_point now,bool input) { if(input) { _lastInput=now; _hasInput=true; } }
   bool Active(Clock::time_point now,bool held) const { return held || (_hasInput && now-_lastInput<std::chrono::seconds(1)); }
-  Clock::time_point Deadline(bool vm,bool active) const { return _hasFrame ? _lastFrame+FrameInterval(vm,active) : Clock::time_point{}; }
-  bool Due(Clock::time_point now,bool vm,bool held) const { return now>=Deadline(vm,Active(now,held)); }
+  Clock::time_point Deadline(bool active) const { return _hasFrame ? _lastFrame+FrameInterval(active) : Clock::time_point{}; }
+  bool Due(Clock::time_point now,bool held) const { return now>=Deadline(Active(now,held)); }
   void Submitted(Clock::time_point now) { _lastFrame=now; _hasFrame=true; }
  private:
   Clock::time_point _lastFrame{},_lastInput{};

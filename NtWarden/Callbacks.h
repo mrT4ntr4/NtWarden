@@ -5,7 +5,7 @@
 
 namespace Callbacks {
 
-	static ImGuiTableFlags table_flags = ImGuiTableFlags_ScrollX |
+	static ImGuiTableFlags table_flags = ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths |
 		ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_BordersV |
 		ImGuiTableFlags_BordersOuterH |

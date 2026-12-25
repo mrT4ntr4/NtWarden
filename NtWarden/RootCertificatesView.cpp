@@ -167,7 +167,7 @@ void RootCertificatesView::BuildToolBar() {
 void RootCertificatesView::BuildTable() {
 	auto filter = GetFilterTextLower();
 	if (BeginTable("rootCertTable", 5, ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
-		ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Hideable |
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Hideable |
 		ImGuiTableFlags_NoSavedSettings)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("Subject");

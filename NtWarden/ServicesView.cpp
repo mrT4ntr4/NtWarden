@@ -117,14 +117,14 @@ void ServicesView::BuildTable() {
 	bool remote = RemoteClient::IsRemoteMode();
 
 	if (BeginTable("svcTable", 4, ImGuiTableFlags_BordersV * 0 | ImGuiTableFlags_Sortable |
-		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable | 0 * ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable | 0 * ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_RowBg | ImGuiTableFlags_Hideable | ImGuiTableFlags_NoSavedSettings
 	)) {
 		TableSetupScrollFreeze(1, 1);
-		TableSetupColumn("Name", ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_NoReorder);
-		TableSetupColumn("Display Name");
-		TableSetupColumn("Current State");
-		TableSetupColumn("Executable Path");
+		TableSetupColumn("Name", ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_NoReorder | ImGuiTableColumnFlags_WidthFixed, 175.0f);
+		TableSetupColumn("Display Name", ImGuiTableColumnFlags_WidthFixed, 275.0f);
+		TableSetupColumn("Current State", ImGuiTableColumnFlags_WidthFixed, 110.0f);
+		TableSetupColumn("Executable Path", ImGuiTableColumnFlags_WidthFixed, 470.0f);
 
 		TableHeadersRow();
 

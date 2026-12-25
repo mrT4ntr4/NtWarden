@@ -749,7 +749,7 @@ void UserHooksView::BuildTable() {
 
 	if (BeginTable("userHooksTable", 6,
 		ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
-		ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders,
 		ImVec2(0.0f, tableHeight))) {
 

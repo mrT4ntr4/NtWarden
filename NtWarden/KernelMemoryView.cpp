@@ -208,7 +208,7 @@ void KernelMemoryView::BuildSummary() {
 void KernelMemoryView::BuildBigPoolTable() {
 	auto filter = GetFilterTextLower();
 	if (ImGui::BeginTable("##BigPoolTable", 5,
-		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable)) {
 		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableSetupColumn("Address");
@@ -243,7 +243,7 @@ void KernelMemoryView::BuildBigPoolTable() {
 void KernelMemoryView::BuildPoolTagTable() {
 	auto filter = GetFilterTextLower();
 	if (ImGui::BeginTable("##PoolTagTable", 7,
-		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable)) {
 		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableSetupColumn("Tag");

@@ -47,6 +47,8 @@ public:
 	void ForceRefreshHandles();
 	const std::vector<HandleEntry>& GetHandles() const;
 	bool IsHandleRefreshPending() const;
+	bool HasCollectedHandles() const { return _handleRefreshSucceeded; }
+	bool HandleRefreshFailed() const { return _lastHandleRefreshTick != 0 && !_handleRefreshSucceeded; }
 
 private:
 	static TargetResult<std::vector<HandleEntry>> EnumHandlesAsync(TargetToken target, uint32_t pid, int64_t createTime);
@@ -65,6 +67,7 @@ private:
 	std::vector<HandleEntry> _handles;
 	std::future<TargetResult<std::vector<HandleEntry>>> _handleFuture;
 	bool _handleRefreshPending{ false };
+	bool _handleRefreshSucceeded{ false };
 	ULONGLONG _lastRegionRefreshTick{ 0 };
 	ULONGLONG _lastModuleRefreshTick{ 0 };
 	ULONGLONG _lastHandleRefreshTick{ 0 };

@@ -385,16 +385,16 @@ void ModulesView::PollByovdResult() {
 void ModulesView::BuildTable()
 {
 	if (BeginTable("modTable", 10, ImGuiTableFlags_BordersV * 0 | ImGuiTableFlags_Sortable |
-		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable | 0 * ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
+		ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable | 0 * ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY |
 		ImGuiTableFlags_RowBg | ImGuiTableFlags_Hideable | ImGuiTableFlags_NoSavedSettings
 	)) {
 		TableSetupScrollFreeze(1, 1);
-		TableSetupColumn("Name", ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_NoReorder);
-		TableSetupColumn("Image Base");
+		TableSetupColumn("Name", ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_NoReorder | ImGuiTableColumnFlags_WidthFixed, 170.0f);
+		TableSetupColumn("Image Base", ImGuiTableColumnFlags_WidthFixed, 150.0f);
 		TableSetupColumn("Image Size");
 		TableSetupColumn("Load Order");
-		TableSetupColumn("Company Name");
-		TableSetupColumn("Full Path");
+		TableSetupColumn("Company Name", ImGuiTableColumnFlags_WidthFixed, 200.0f);
+		TableSetupColumn("Full Path", ImGuiTableColumnFlags_WidthFixed, 490.0f);
 		TableSetupColumn("SHA256", ImGuiTableColumnFlags_DefaultHide);
 		TableSetupColumn("CVE", ImGuiTableColumnFlags_DefaultHide);
 		TableSetupColumn("Match", ImGuiTableColumnFlags_DefaultHide);

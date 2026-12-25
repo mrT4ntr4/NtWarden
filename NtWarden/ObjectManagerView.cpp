@@ -229,14 +229,18 @@ namespace {
 		auto node = std::make_unique<ObjectManagerView::DirectoryNode>();
 		node->Name = name;
 		node->FullPath = path;
-		if (!succeeded || !target.IsCurrent()) { succeeded = false; return node; }
+		if (!target.IsCurrent()) { succeeded = false; return node; }
 		node->Objects = EnumDirectoryEntries(path, target, succeeded);
+		node->Available = succeeded;
 
 		for (const auto& entry : node->Objects) {
 			if (!entry.IsDirectory)
 				continue;
-			node->Children.push_back(BuildDirectoryTree(entry.FullPath, entry.Name, target, succeeded));
-			if (!succeeded) break;
+			if (!target.IsCurrent()) { succeeded = false; break; }
+			bool childSucceeded = true;
+			auto child = BuildDirectoryTree(entry.FullPath, entry.Name, target, childSucceeded);
+			node->UnavailableDescendants += child->UnavailableDescendants + (child->Available ? 0 : 1);
+			node->Children.push_back(std::move(child));
 		}
 		return node;
 	}
@@ -435,12 +439,28 @@ void ObjectManagerView::Refresh() {
  }); MarkUpdated();
 }
 void ObjectManagerView::PollAsyncResults() {
- if(!_refreshFuture.valid() || _refreshFuture.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready) return;
- try { auto result=_refreshFuture.get(); if(result.CanPublish()) {
-  _selectedDirectory=nullptr; _root=std::move(result.Value); RebuildFlatCache();
-  SelectDirectoryByPath(_selectedDirectoryPath.empty() ? std::wstring(L"\\") : _selectedDirectoryPath);
-  if(!_selectedDirectory && _root) SelectDirectory(_root.get()); MarkUpdated();
- }} catch(const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog,"Object namespace refresh failed: %s",error.what()); }
+	if (!_refreshFuture.valid() || _refreshFuture.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+		return;
+	try {
+		auto result = _refreshFuture.get();
+		if (!result.Target.IsCurrent())
+			return;
+		_refreshFailed = !result.Succeeded;
+		MarkUpdated();
+		if (_refreshFailed)
+			return;
+		_selectedDirectory = nullptr;
+		_root = std::move(result.Value);
+		RebuildFlatCache();
+		SelectDirectoryByPath(_selectedDirectoryPath.empty() ? std::wstring(L"\\") : _selectedDirectoryPath);
+		if (!_selectedDirectory)
+			SelectDirectory(_root.get());
+	}
+	catch (const std::exception& error) {
+		_refreshFailed = true;
+		MarkUpdated();
+		LoggerView::AddLog(LoggerView::UserModeLog, "Object namespace refresh failed: %s", error.what());
+	}
 }
 
 void ObjectManagerView::BuildWindow() {
@@ -475,10 +495,16 @@ void ObjectManagerView::BuildToolBar() {
 }
 
 void ObjectManagerView::BuildContent() {
+	if (_refreshFailed)
+		ImGui::TextDisabled(_root ? "Namespace refresh failed. Showing the previous results." : "Could not enumerate the object namespace.");
 	if (_root == nullptr) {
-		ImGui::TextDisabled("Refreshing object namespace...");
+		if (!_refreshFailed && _refreshFuture.valid())
+			ImGui::TextDisabled("Refreshing object namespace...");
 		return;
 	}
+
+	if (_root->UnavailableDescendants)
+		ImGui::TextDisabled("Partial results: %zu directories could not be enumerated.", _root->UnavailableDescendants);
 
 	if (_listMode) {
 		BuildObjectListPane();
@@ -524,7 +550,9 @@ void ObjectManagerView::BuildTreeNode(DirectoryNode& node) {
 		flags |= ImGuiTreeNodeFlags_DefaultOpen;
 
 	auto label = WideToUtf8(node.FullPath == L"\\" ? std::wstring_view(L"\\") : std::wstring_view(node.Name));
-	auto open = ImGui::TreeNodeEx(static_cast<void*>(&node), flags, "%s", label.c_str());
+	auto id = WideToUtf8(node.FullPath);
+	auto open = ImGui::TreeNodeEx(id.c_str(), flags, "%s%s", label.c_str(),
+		node.Available ? "" : " (unavailable)");
 	if (ImGui::IsItemClicked())
 		SelectDirectory(&node);
 
@@ -575,7 +603,7 @@ void ObjectManagerView::BuildObjectListPane() {
 
 	if (ImGui::BeginTable("##ObjectManagerTable", 4,
 		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
-		ImGuiTableFlags_ScrollX | ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
 		ImGuiTableFlags_Sortable)) {
 		ImGui::TableSetupScrollFreeze(1, 1);
 		ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_DefaultSort);
@@ -708,4 +736,4 @@ bool ObjectManagerView::JumpToTarget() {
 	return false;
 }
 
-void ObjectManagerView::ResetForTargetChange() { _selectedDirectory = nullptr; _root.reset(); _flatObjects.clear(); _selectedDirectoryPath = L"\\"; _selectedObjectPath.clear(); }
+void ObjectManagerView::ResetForTargetChange() { _selectedDirectory = nullptr; _root.reset(); _refreshFailed = false; _flatObjects.clear(); _selectedDirectoryPath = L"\\"; _selectedObjectPath.clear(); }

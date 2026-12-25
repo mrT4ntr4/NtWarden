@@ -1,7 +1,0 @@
-# Collector fixtures
-
-Run `./tests/collectors/run.ps1` from PowerShell. The runner uses installed Visual Studio 2022 Community MSBuild, Release x64, and the repository's existing WIL package. It compiles the actual collector implementations into a fixture executable with deterministic shims at the native API boundary. It never queries host process snapshots or host memory regions, and never loads a driver.
-
-The executable runs once for standard process/thread records and once for full process/extended thread records. Fixtures cover region changes and empty transitions, 10,000 unchanged regions, initialization and SID copying, repeated thread snapshots, failed queries/timing/deltas, growing and bounded query retries, and trailing-storage lifetime. Its allocation shim catches mismatched array/scalar deallocation and limits individual allocations in the large-region fixture so the old quadratic deletion bug cannot exhaust host memory.
-
-To reproduce RED against the pre-fix code, run `./tests/collectors/run.ps1 -BaselineRef 66bbf54667fa5f46fac3648792897bfd30877e7f`. This exports only the seven collector source/header files into ignored `bin/baseline`, then builds the same fixtures against them. Run normally afterwards to rebuild against the current sources. Test outputs go in `tests/collectors/bin` and `tests/collectors/obj`; the separate library validation output belongs in `bin/build` and `obj/winsys`.

@@ -159,7 +159,7 @@ void KernelIntegrityView::BuildKernelIntegrityTable() {
 
 	TextDisabled("Note: Full in-memory comparison requires kernel driver IOCTL support.");
 
-	if (BeginTable("kernIntegrityTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
+	if (BeginTable("kernIntegrityTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg)) {
 		TableSetupScrollFreeze(1, 1);
 		TableSetupColumn("Function");
 		TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 140.0f);

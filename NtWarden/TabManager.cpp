@@ -601,10 +601,12 @@ void TabManager::BuildKernelModeContent() {
 		if (ImGui::BeginTabItem("Callbacks")) {
 			_activeKernelTab = "Callbacks";
 			if (kernelAvailable) {
+				ImGui::BeginChild("##KernelCallbacksContent");
 				Callbacks::RenderCallbackTables();
 				ImGui::Spacing();
 				ImGui::Separator();
 				Callbacks::RenderIntegrityTable();
+				ImGui::EndChild();
 			}
 			else
 				ImGui::TextUnformatted("Kernel callbacks require a verified driver.");
@@ -761,12 +763,8 @@ else if (_activeKernelTab == "IRP Dispatch")
 void TabManager::BuildOptionsMenu() {
 	if (BeginMenu("Options")) {
 		auto& settings=Globals::Get().GetSettings();
-		ImGui::Checkbox("VM mode",&settings.VmMode);
-		ImGui::BeginDisabled(settings.VmMode);
 		ImGui::Checkbox("Show pet",&settings.ShowPet);
 		ImGui::Checkbox("Extra native viewports",&settings.ExtraViewports);
-		ImGui::EndDisabled();
-		if(settings.VmMode) ImGui::TextDisabled("VM mode suppresses the pet and extra viewports; overlay stays available.");
 		if (MenuItem("Always On Top", nullptr, &_alwaysOnTop)) {
 			::SetWindowPos(Globals::Get().GetMainHwnd(), !_alwaysOnTop ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE);
 		}

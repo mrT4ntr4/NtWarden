@@ -19,6 +19,8 @@ public:
 		std::wstring FullPath;
 		std::vector<std::unique_ptr<DirectoryNode>> Children;
 		std::vector<ObjectEntry> Objects;
+		bool Available{ true };
+		size_t UnavailableDescendants{};
 	};
 
 	ObjectManagerView();
@@ -42,6 +44,7 @@ private:
 
 	std::future<TargetResult<std::unique_ptr<DirectoryNode>>> _refreshFuture;
 	std::unique_ptr<DirectoryNode> _root;
+	bool _refreshFailed{ false };
 	DirectoryNode* _selectedDirectory{ nullptr };
 	std::vector<ObjectEntry*> _flatObjects;
 	std::wstring _selectedDirectoryPath{ L"\\" };

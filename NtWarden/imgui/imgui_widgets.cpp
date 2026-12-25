@@ -912,6 +912,8 @@ void ImGui::Scrollbar(ImGuiAxis axis)
     float size_contents = window->ContentSize[axis] + window->WindowPadding[axis] * 2.0f;
     ImS64 scroll = (ImS64)window->Scroll[axis];
     ScrollbarEx(bb, id, axis, &scroll, (ImS64)size_avail, (ImS64)size_contents, rounding_corners);
+    if (axis == ImGuiAxis_Y && g.ActiveId == id)
+        window->WheelScrollYActive = false;
     window->Scroll[axis] = (float)scroll;
 }
 
