@@ -12,6 +12,9 @@ class PerformanceView {
 
 public:
 
+	static void PollAsyncResults();
+	static void ResetForTargetChange();
+	static void Shutdown();
 	static float CalculateCPULoad(ULONG64 idleTicks, ULONG64 totalTicks);
 	static ULONG64 FileTimeToInt64(const FILETIME& ft) { return (((unsigned long long)(ft.dwHighDateTime)) << 32) | ((unsigned long long)ft.dwLowDateTime); }
 	static float GetCPULoad();

@@ -43,6 +43,13 @@
 #include <stdio.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include "../RenderPolicy.h"
+#include "../LoggerView.h"
+
+static void ImGui_ImplDX11_ReportFailure(const char* operation, HRESULT status) {
+    LoggerView::AddLog(LoggerView::UserModeLog,"D3D %s failed (0x%08X). Restart NtWarden.",operation,static_cast<unsigned>(status));
+    ::PostQuitMessage(1);
+}
 #ifdef _MSC_VER
 #pragma comment(lib, "d3dcompiler") // Automatically link with d3dcompiler.lib as we are using D3DCompile() below.
 #endif
@@ -132,6 +139,7 @@ void ImGui_ImplDX11_RenderDrawData(ImDrawData* draw_data)
         return;
 
     ImGui_ImplDX11_Data* bd = ImGui_ImplDX11_GetBackendData();
+    if(!bd->pFontSampler || !bd->pVertexConstantBuffer || !bd->pFontTextureView) return;
     ID3D11DeviceContext* ctx = bd->pd3dDeviceContext;
 
     // Create and grow vertex/index buffers if needed
@@ -167,8 +175,10 @@ void ImGui_ImplDX11_RenderDrawData(ImDrawData* draw_data)
     D3D11_MAPPED_SUBRESOURCE vtx_resource, idx_resource;
     if (ctx->Map(bd->pVB, 0, D3D11_MAP_WRITE_DISCARD, 0, &vtx_resource) != S_OK)
         return;
-    if (ctx->Map(bd->pIB, 0, D3D11_MAP_WRITE_DISCARD, 0, &idx_resource) != S_OK)
+    if (ctx->Map(bd->pIB, 0, D3D11_MAP_WRITE_DISCARD, 0, &idx_resource) != S_OK) {
+        ctx->Unmap(bd->pVB,0);
         return;
+    }
     ImDrawVert* vtx_dst = (ImDrawVert*)vtx_resource.pData;
     ImDrawIdx* idx_dst = (ImDrawIdx*)idx_resource.pData;
     for (int n = 0; n < draw_data->CmdListsCount; n++)
@@ -314,7 +324,7 @@ void ImGui_ImplDX11_RenderDrawData(ImDrawData* draw_data)
     ctx->IASetInputLayout(old.InputLayout); if (old.InputLayout) old.InputLayout->Release();
 }
 
-static void ImGui_ImplDX11_CreateFontsTexture()
+static bool ImGui_ImplDX11_CreateFontsTexture()
 {
     // Build texture atlas
     ImGuiIO& io = ImGui::GetIO();
@@ -342,8 +352,8 @@ static void ImGui_ImplDX11_CreateFontsTexture()
         subResource.pSysMem = pixels;
         subResource.SysMemPitch = desc.Width * 4;
         subResource.SysMemSlicePitch = 0;
-        bd->pd3dDevice->CreateTexture2D(&desc, &subResource, &pTexture);
-        IM_ASSERT(pTexture != nullptr);
+        auto textureStatus=bd->pd3dDevice->CreateTexture2D(&desc,&subResource,&pTexture);
+        if(FAILED(textureStatus) || !pTexture) return false;
 
         // Create texture view
         D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc;
@@ -352,8 +362,9 @@ static void ImGui_ImplDX11_CreateFontsTexture()
         srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         srvDesc.Texture2D.MipLevels = desc.MipLevels;
         srvDesc.Texture2D.MostDetailedMip = 0;
-        bd->pd3dDevice->CreateShaderResourceView(pTexture, &srvDesc, &bd->pFontTextureView);
+        auto viewStatus=bd->pd3dDevice->CreateShaderResourceView(pTexture,&srvDesc,&bd->pFontTextureView);
         pTexture->Release();
+        if(FAILED(viewStatus)) return false;
     }
 
     // Store our identifier
@@ -372,7 +383,7 @@ static void ImGui_ImplDX11_CreateFontsTexture()
         desc.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
         desc.MinLOD = 0.f;
         desc.MaxLOD = 0.f;
-        bd->pd3dDevice->CreateSamplerState(&desc, &bd->pFontSampler);
+        return SUCCEEDED(bd->pd3dDevice->CreateSamplerState(&desc,&bd->pFontSampler));
     }
 }
 
@@ -451,7 +462,7 @@ bool    ImGui_ImplDX11_CreateDeviceObjects()
             desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
             desc.MiscFlags = 0;
-            bd->pd3dDevice->CreateBuffer(&desc, nullptr, &bd->pVertexConstantBuffer);
+            if(FAILED(bd->pd3dDevice->CreateBuffer(&desc, nullptr, &bd->pVertexConstantBuffer))) return false;
         }
     }
 
@@ -497,7 +508,7 @@ bool    ImGui_ImplDX11_CreateDeviceObjects()
         desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
         desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
         desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        bd->pd3dDevice->CreateBlendState(&desc, &bd->pBlendState);
+        if(FAILED(bd->pd3dDevice->CreateBlendState(&desc, &bd->pBlendState))) return false;
     }
 
     // Create the rasterizer state
@@ -508,7 +519,7 @@ bool    ImGui_ImplDX11_CreateDeviceObjects()
         desc.CullMode = D3D11_CULL_NONE;
         desc.ScissorEnable = true;
         desc.DepthClipEnable = true;
-        bd->pd3dDevice->CreateRasterizerState(&desc, &bd->pRasterizerState);
+        if(FAILED(bd->pd3dDevice->CreateRasterizerState(&desc, &bd->pRasterizerState))) return false;
     }
 
     // Create depth-stencil State
@@ -522,12 +533,10 @@ bool    ImGui_ImplDX11_CreateDeviceObjects()
         desc.FrontFace.StencilFailOp = desc.FrontFace.StencilDepthFailOp = desc.FrontFace.StencilPassOp = D3D11_STENCIL_OP_KEEP;
         desc.FrontFace.StencilFunc = D3D11_COMPARISON_ALWAYS;
         desc.BackFace = desc.FrontFace;
-        bd->pd3dDevice->CreateDepthStencilState(&desc, &bd->pDepthStencilState);
+        if(FAILED(bd->pd3dDevice->CreateDepthStencilState(&desc, &bd->pDepthStencilState))) return false;
     }
 
-    ImGui_ImplDX11_CreateFontsTexture();
-
-    return true;
+    return ImGui_ImplDX11_CreateFontsTexture();
 }
 
 void    ImGui_ImplDX11_InvalidateDeviceObjects()
@@ -607,8 +616,8 @@ void ImGui_ImplDX11_NewFrame()
     ImGui_ImplDX11_Data* bd = ImGui_ImplDX11_GetBackendData();
     IM_ASSERT(bd != nullptr && "Did you call ImGui_ImplDX11_Init()?");
 
-    if (!bd->pFontSampler)
-        ImGui_ImplDX11_CreateDeviceObjects();
+    if (!bd->pFontSampler && !ImGui_ImplDX11_CreateDeviceObjects())
+        ImGui_ImplDX11_ReportFailure("renderer resource creation",E_FAIL);
 }
 
 //--------------------------------------------------------------------------------------------------------
@@ -654,15 +663,16 @@ static void ImGui_ImplDX11_CreateWindow(ImGuiViewport* viewport)
     sd.Flags = 0;
 
     IM_ASSERT(vd->SwapChain == nullptr && vd->RTView == nullptr);
-    bd->pFactory->CreateSwapChain(bd->pd3dDevice, &sd, &vd->SwapChain);
+    auto swapStatus=bd->pFactory->CreateSwapChain(bd->pd3dDevice,&sd,&vd->SwapChain);
+    if(FAILED(swapStatus) || !vd->SwapChain) { ImGui_ImplDX11_ReportFailure("viewport swap-chain creation",swapStatus); return; }
 
     // Create the render target
     if (vd->SwapChain)
     {
-        ID3D11Texture2D* pBackBuffer;
-        vd->SwapChain->GetBuffer(0, IID_PPV_ARGS(&pBackBuffer));
-        bd->pd3dDevice->CreateRenderTargetView(pBackBuffer, nullptr, &vd->RTView);
-        pBackBuffer->Release();
+        ID3D11Texture2D* pBackBuffer=nullptr;
+        auto status=CheckedRenderTarget([&] { auto hr=vd->SwapChain->GetBuffer(0,IID_PPV_ARGS(&pBackBuffer)); return SUCCEEDED(hr) && !pBackBuffer ? E_FAIL : hr; },
+            [&] { return bd->pd3dDevice->CreateRenderTargetView(pBackBuffer,nullptr,&vd->RTView); },[&] { pBackBuffer->Release(); });
+        if(FAILED(status)) ImGui_ImplDX11_ReportFailure("viewport render target creation",status);
     }
 }
 
@@ -686,19 +696,17 @@ static void ImGui_ImplDX11_SetWindowSize(ImGuiViewport* viewport, ImVec2 size)
 {
     ImGui_ImplDX11_Data* bd = ImGui_ImplDX11_GetBackendData();
     ImGui_ImplDX11_ViewportData* vd = (ImGui_ImplDX11_ViewportData*)viewport->RendererUserData;
-    if (vd->RTView)
-    {
-        vd->RTView->Release();
-        vd->RTView = nullptr;
-    }
     if (vd->SwapChain)
     {
-        ID3D11Texture2D* pBackBuffer = nullptr;
-        vd->SwapChain->ResizeBuffers(0, (UINT)size.x, (UINT)size.y, DXGI_FORMAT_UNKNOWN, 0);
-        vd->SwapChain->GetBuffer(0, IID_PPV_ARGS(&pBackBuffer));
-        if (pBackBuffer == nullptr) { fprintf(stderr, "ImGui_ImplDX11_SetWindowSize() failed creating buffers.\n"); return; }
-        bd->pd3dDevice->CreateRenderTargetView(pBackBuffer, nullptr, &vd->RTView);
-        pBackBuffer->Release();
+        auto status=ResizeRenderTarget([&] { bd->pd3dDeviceContext->OMSetRenderTargets(0,nullptr,nullptr); },
+            [&] { if(vd->RTView) { vd->RTView->Release(); vd->RTView=nullptr; } },
+            [&] { return vd->SwapChain->ResizeBuffers(0,(UINT)size.x,(UINT)size.y,DXGI_FORMAT_UNKNOWN,0); },
+            [&] {
+                ID3D11Texture2D* pBackBuffer=nullptr;
+                return CheckedRenderTarget([&] { auto hr=vd->SwapChain->GetBuffer(0,IID_PPV_ARGS(&pBackBuffer)); return SUCCEEDED(hr) && !pBackBuffer ? E_FAIL : hr; },
+                    [&] { return bd->pd3dDevice->CreateRenderTargetView(pBackBuffer,nullptr,&vd->RTView); },[&] { pBackBuffer->Release(); });
+            });
+        if(FAILED(status)) ImGui_ImplDX11_ReportFailure("viewport resize/target",status);
     }
 }
 
@@ -706,6 +714,7 @@ static void ImGui_ImplDX11_RenderWindow(ImGuiViewport* viewport, void*)
 {
     ImGui_ImplDX11_Data* bd = ImGui_ImplDX11_GetBackendData();
     ImGui_ImplDX11_ViewportData* vd = (ImGui_ImplDX11_ViewportData*)viewport->RendererUserData;
+    if(!vd || !vd->RTView || !vd->SwapChain || !bd->pFontSampler || !bd->pVertexConstantBuffer) return;
     ImVec4 clear_color = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
     bd->pd3dDeviceContext->OMSetRenderTargets(1, &vd->RTView, nullptr);
     if (!(viewport->Flags & ImGuiViewportFlags_NoRendererClear))
@@ -716,7 +725,9 @@ static void ImGui_ImplDX11_RenderWindow(ImGuiViewport* viewport, void*)
 static void ImGui_ImplDX11_SwapBuffers(ImGuiViewport* viewport, void*)
 {
     ImGui_ImplDX11_ViewportData* vd = (ImGui_ImplDX11_ViewportData*)viewport->RendererUserData;
-    vd->SwapChain->Present(0, 0); // Present without vsync
+    if(!vd || !vd->SwapChain || !vd->RTView) return;
+    auto status=vd->SwapChain->Present(0,0);
+    if(FAILED(status)) ImGui_ImplDX11_ReportFailure("viewport presentation",status);
 }
 
 static void ImGui_ImplDX11_InitPlatformInterface()

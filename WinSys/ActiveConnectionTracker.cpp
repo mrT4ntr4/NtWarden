@@ -72,258 +72,48 @@ namespace {
 		conn->TimeStamp = item.liCreateTimestamp.QuadPart;
 	}
 
-	void AddTcp4Connections(PMIB_TCPTABLE_OWNER_MODULE table, ActiveConnectionTracker::ConnectionMap& allConnections,
-		ActiveConnectionTracker::ConnectionMap& map, ActiveConnectionTracker::ConnectionVec& current,
-		ActiveConnectionTracker::ConnectionVec& newConnections, ActiveConnectionTracker::ConnectionVec& local, bool first) {
-		auto count = table->dwNumEntries;
-		auto& items = table->table;
-
-		for (DWORD i = 0; i < count; i++) {
-			const auto& item = items[i];
-			std::shared_ptr<Connection> conn;
-			if (first) {
-				conn = std::make_shared<Connection>();
-				InitTcp4Connection(conn.get(), item);
-				current.push_back(conn);
-				allConnections.insert({ *conn, conn });
+	template<typename Table, typename Query, typename Init>
+	bool ReadTable(Query query, Init init, ActiveConnectionTracker::ConnectionVec& rows) {
+		DWORD size = 1 << 16;
+		for (int attempt = 0; attempt < 4 && size <= (16 << 20); ++attempt) {
+			std::vector<BYTE> buffer(size);
+			auto error = query(buffer.data(), &size);
+			if (error == ERROR_INSUFFICIENT_BUFFER) continue;
+			if (error != NO_ERROR) return false;
+			auto table = reinterpret_cast<Table*>(buffer.data());
+			if (table->dwNumEntries > (buffer.size() - offsetof(Table, table)) / sizeof(table->table[0])) return false;
+			for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+				auto record = std::make_shared<Connection>();
+				init(record.get(), table->table[i]);
+				rows.push_back(std::move(record));
 			}
-			else {
-				Connection key;
-				key.LocalAddress = item.dwLocalAddr;
-				key.RemoteAddress = item.dwRemoteAddr;
-				key.LocalPort = item.dwLocalPort;
-				key.RemotePort = item.dwRemotePort;
-				key.Pid = item.dwOwningPid;
-				key.Type = ConnectionType::Tcp;
-
-				if (auto it = map.find(key); it != map.end()) {
-					conn = it->second;
-					map.erase(key);
-				}
-				else {
-					conn = std::make_shared<Connection>();
-					InitTcp4Connection(conn.get(), item);
-					allConnections.insert({ *conn, conn });
-					newConnections.push_back(conn);
-				}
-				conn->State = static_cast<MIB_TCP_STATE>(item.dwState);
-				local.push_back(conn);
-			}
+			return true;
 		}
-	}
-
-	void AddTcp6Connections(PMIB_TCP6TABLE_OWNER_MODULE table, ActiveConnectionTracker::ConnectionMap& allConnections,
-		ActiveConnectionTracker::ConnectionMap& map, ActiveConnectionTracker::ConnectionVec& current,
-		ActiveConnectionTracker::ConnectionVec& newConnections, ActiveConnectionTracker::ConnectionVec& local, bool first) {
-		auto count = table->dwNumEntries;
-		const auto& items = table->table;
-
-		for (DWORD i = 0; i < count; i++) {
-			const auto& item = items[i];
-			std::shared_ptr<Connection> conn;
-			if (first) {
-				conn = std::make_shared<Connection>();
-				InitTcp6Connection(conn.get(), item);
-				current.push_back(conn);
-				allConnections.insert({ *conn, conn });
-			}
-			else {
-				Connection key;
-				key.LocalPort = item.dwLocalPort;
-				::memcpy(key.ucLocalAddress, item.ucLocalAddr, sizeof(key.ucLocalAddress));
-				::memcpy(key.ucRemoteAddress, item.ucRemoteAddr, sizeof(key.ucRemoteAddress));
-				key.RemotePort = item.dwRemotePort;
-				key.Pid = item.dwOwningPid;
-				key.Type = ConnectionType::TcpV6;
-
-				if (auto it = map.find(key); it != map.end()) {
-					conn = it->second;
-					map.erase(key);
-				}
-				else {
-					conn = std::make_shared<Connection>();
-					InitTcp6Connection(conn.get(), item);
-					allConnections.insert({ *conn, conn });
-					newConnections.push_back(conn);
-				}
-				conn->State = static_cast<MIB_TCP_STATE>(item.dwState);
-				local.push_back(conn);
-			}
-		}
-	}
-
-	void AddUdp4Connections(PMIB_UDPTABLE_OWNER_MODULE table, ActiveConnectionTracker::ConnectionMap& allConnections,
-		ActiveConnectionTracker::ConnectionMap& map, ActiveConnectionTracker::ConnectionVec& current,
-		ActiveConnectionTracker::ConnectionVec& newConnections, ActiveConnectionTracker::ConnectionVec& local, bool first) {
-		auto count = table->dwNumEntries;
-		const auto& items = table->table;
-
-		for (DWORD i = 0; i < count; i++) {
-			const auto& item = items[i];
-			std::shared_ptr<Connection> conn;
-			if (first) {
-				conn = std::make_shared<Connection>();
-				InitUdp4Connection(conn.get(), item);
-				current.push_back(conn);
-				allConnections.insert({ *conn, conn });
-			}
-			else {
-				Connection key;
-				key.LocalAddress = item.dwLocalAddr;
-				key.LocalPort = item.dwLocalPort;
-				key.Pid = item.dwOwningPid;
-				key.Type = ConnectionType::Udp;
-
-				if (auto it = map.find(key); it != map.end()) {
-					conn = it->second;
-					map.erase(key);
-				}
-				else {
-					conn = std::make_shared<Connection>();
-					InitUdp4Connection(conn.get(), item);
-					allConnections.insert({ key, conn });
-					newConnections.push_back(conn);
-				}
-				local.push_back(conn);
-			}
-		}
-	}
-
-	void AddUdp6Connections(PMIB_UDP6TABLE_OWNER_MODULE table, ActiveConnectionTracker::ConnectionMap& allConnections,
-		ActiveConnectionTracker::ConnectionMap& map, ActiveConnectionTracker::ConnectionVec& current,
-		ActiveConnectionTracker::ConnectionVec& newConnections, ActiveConnectionTracker::ConnectionVec& local, bool first) {
-		auto count = table->dwNumEntries;
-		const auto& items = table->table;
-
-		for (DWORD i = 0; i < count; i++) {
-			const auto& item = items[i];
-			std::shared_ptr<Connection> conn;
-			if (first) {
-				conn = std::make_shared<Connection>();
-				InitUdp6Connection(conn.get(), item);
-				current.push_back(conn);
-				allConnections.insert({ *conn, conn });
-			}
-			else {
-				Connection key;
-				::memcpy(key.ucLocalAddress, item.ucLocalAddr, sizeof(item.ucLocalAddr));
-				key.LocalPort = item.dwLocalPort;
-				key.Pid = item.dwOwningPid;
-				key.Type = ConnectionType::UdpV6;
-
-				if (auto it = map.find(key); it != map.end()) {
-					conn = it->second;
-					map.erase(key);
-				}
-				else {
-					conn = std::make_shared<Connection>();
-					InitUdp6Connection(conn.get(), item);
-					allConnections.insert({ key, conn });
-					newConnections.push_back(conn);
-				}
-				local.push_back(conn);
-			}
-		}
+		return false;
 	}
 }
 
-
 int WinSys::ActiveConnectionTracker::EnumConnections() {
-	DWORD size = 1 << 16;
-	auto orgSize = size;
-	DWORD error = NO_ERROR;
-	void* buffer = nullptr;
-
-	bool first = _connections.empty();
-	_newConnections.clear();
-	_closedConnections.clear();
-	if (first) {
-		_connectionMap.reserve(512);
-		_newConnections.reserve(16);
-		_closedConnections.reserve(16);
+	// No published record/map is touched until every requested native table succeeds.
+	ConnectionVec rows;
+	auto wanted = [&](ConnectionType type) { return (_trackedConnections & type) == type; };
+	bool ok = true;
+	if (wanted(ConnectionType::Tcp)) ok = ReadTable<MIB_TCPTABLE_OWNER_MODULE>([](auto p, auto n) { return ::GetExtendedTcpTable(p,n,FALSE,AF_INET,TCP_TABLE_OWNER_MODULE_ALL,0); }, InitTcp4Connection, rows);
+	if (ok && wanted(ConnectionType::TcpV6)) ok = ReadTable<MIB_TCP6TABLE_OWNER_MODULE>([](auto p, auto n) { return ::GetExtendedTcpTable(p,n,FALSE,AF_INET6,TCP_TABLE_OWNER_MODULE_ALL,0); }, InitTcp6Connection, rows);
+	if (ok && wanted(ConnectionType::Udp)) ok = ReadTable<MIB_UDPTABLE_OWNER_MODULE>([](auto p, auto n) { return ::GetExtendedUdpTable(p,n,FALSE,AF_INET,UDP_TABLE_OWNER_MODULE,0); }, InitUdp4Connection, rows);
+	if (ok && wanted(ConnectionType::UdpV6)) ok = ReadTable<MIB_UDP6TABLE_OWNER_MODULE>([](auto p, auto n) { return ::GetExtendedUdpTable(p,n,FALSE,AF_INET6,UDP_TABLE_OWNER_MODULE,0); }, InitUdp6Connection, rows);
+	_newConnections.clear(); _closedConnections.clear();
+	if (!ok) return -1;
+	ConnectionMap next;
+	for (const auto& row : rows) {
+		next.emplace(*row, row);
+		if (_hasSnapshot && !_connectionMap.count(*row)) _newConnections.push_back(row);
 	}
-
-	auto map = _connectionMap;
-	std::vector<std::shared_ptr<Connection>> local;
-	local.reserve(256);
-	if ((_trackedConnections & ConnectionType::Tcp) == ConnectionType::Tcp) {
-		do
-		{
-			buffer = ::VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-			if (!buffer)
-				return -1;
-			error = ::GetExtendedTcpTable(buffer, &size, FALSE, AF_INET, TCP_TABLE_OWNER_MODULE_ALL, 0);
-			if (error != NO_ERROR)
-				::VirtualFree(buffer, 0, MEM_RELEASE);
-		} while (error == ERROR_INSUFFICIENT_BUFFER);
-
-		if (error == NOERROR) {
-			auto table = (PMIB_TCPTABLE_OWNER_MODULE)buffer;
-			AddTcp4Connections(table, _connectionMap, map, _connections, _newConnections, local, first);
-			::VirtualFree(buffer,0,MEM_RELEASE);
-		}
-	}
-	if ((_trackedConnections & ConnectionType::TcpV6) == ConnectionType::TcpV6) {
-		size = orgSize;
-		do
-		{
-			buffer = ::VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-			if (!buffer)
-				return -1;
-			error = ::GetExtendedTcpTable(buffer, &size, FALSE, AF_INET6, TCP_TABLE_OWNER_MODULE_ALL, 0);
-			if (error != NO_ERROR)
-				::VirtualFree(buffer, 0, MEM_RELEASE);
-		} while (error == ERROR_INSUFFICIENT_BUFFER);
-		if (error == NOERROR) {
-			auto table = (PMIB_TCP6TABLE_OWNER_MODULE)buffer;
-			AddTcp6Connections(table, _connectionMap, map, _connections, _newConnections, local, first);
-			::VirtualFree(buffer, 0, MEM_RELEASE);
-		}
-	}
-	if ((_trackedConnections & ConnectionType::Udp) == ConnectionType::Udp) {
-		size = orgSize;
-		do
-		{
-			buffer = ::VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-			if (!buffer)
-				return -1;
-			error = ::GetExtendedUdpTable(buffer, &size, FALSE, AF_INET, UDP_TABLE_OWNER_MODULE, 0);
-			if (error != NO_ERROR)
-				::VirtualFree(buffer, 0, MEM_RELEASE);
-		} while (error == ERROR_INSUFFICIENT_BUFFER);
-		if (error == NOERROR) {
-			auto table = (PMIB_UDPTABLE_OWNER_MODULE)buffer;
-			AddUdp4Connections(table, _connectionMap, map, _connections, _newConnections, local, first);
-			::VirtualFree(buffer, 0, MEM_RELEASE);
-		}
-	}
-	if ((_trackedConnections & ConnectionType::UdpV6) == ConnectionType::UdpV6) {
-		size = orgSize;
-		do
-		{
-			buffer = ::VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-			if (!buffer)
-				return -1;
-			error = ::GetExtendedUdpTable(buffer, &size, FALSE, AF_INET6, UDP_TABLE_OWNER_MODULE, 0);
-			if (error != NO_ERROR)
-				::VirtualFree(buffer, 0, MEM_RELEASE);
-		} while (error == ERROR_INSUFFICIENT_BUFFER);
-		if (error == NOERROR) {
-			auto table = (PMIB_UDP6TABLE_OWNER_MODULE)buffer;
-			AddUdp6Connections(table, _connectionMap, map, _connections, _newConnections, local, first);
-			::VirtualFree(buffer, 0, MEM_RELEASE);
-		}
-	}
-
-	for (const auto& [key, conn] : map) {
-		_closedConnections.push_back(conn);
-		_connectionMap.erase(*conn);
-	}
-
-	if (!first) {
-		_connections = std::move(local);
-	}
-	
+	for (const auto& [key, row] : _connectionMap)
+		if (!next.count(key)) _closedConnections.push_back(row);
+	_hasSnapshot=true;
+	_connectionMap = std::move(next);
+	_connections = std::move(rows);
 	return static_cast<int>(_connections.size());
 }
 
@@ -336,6 +126,7 @@ ConnectionType ActiveConnectionTracker::GetTrackingFlags() const {
 }
 
 void ActiveConnectionTracker::Reset() {
+	_hasSnapshot=false;
 	_connections.clear();
 	_newConnections.clear();
 	_closedConnections.clear();

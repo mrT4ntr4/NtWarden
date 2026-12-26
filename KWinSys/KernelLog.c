@@ -91,7 +91,8 @@ VOID WinSysTrace(PCSTR Format, ...) {
 }
 
 NTSTATUS WinSysHandleQueryKernelLogs(PIRP Irp, PIO_STACK_LOCATION stack) {
-	KERNEL_LOG_QUERY* request;
+	KERNEL_LOG_QUERY requestValue;
+	KERNEL_LOG_QUERY* request = &requestValue;
 	KERNEL_LOG_RESULT* result;
 	KERNEL_LOG_ENTRY* entries;
 	ULONG requestedSequence;
@@ -108,7 +109,7 @@ NTSTATUS WinSysHandleQueryKernelLogs(PIRP Irp, PIO_STACK_LOCATION stack) {
 		stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(KERNEL_LOG_RESULT))
 		return CompleteRequest(Irp, STATUS_BUFFER_TOO_SMALL, 0);
 
-	request = (KERNEL_LOG_QUERY*)Irp->AssociatedIrp.SystemBuffer;
+	requestValue = *(KERNEL_LOG_QUERY*)Irp->AssociatedIrp.SystemBuffer;
 	result = (KERNEL_LOG_RESULT*)Irp->AssociatedIrp.SystemBuffer;
 	RtlZeroMemory(result, stack->Parameters.DeviceIoControl.OutputBufferLength);
 

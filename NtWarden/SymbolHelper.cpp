@@ -1,4 +1,7 @@
 #include "pch.h"
+#include <mutex>
+// DbgHelp is process-global and not thread-safe, including across helper instances.
+static std::recursive_mutex s_dbgHelpMutex;
 #include "SymbolHelper.h"
 #include "LoggerView.h"
 
@@ -568,21 +571,24 @@ static void InitSymbolEngine(HANDLE hProcess, bool& initialized) {
 		auto err = GetLastError();
 		CStringA msg;
 		msg.Format("SymInitialize failed: 0x%08X (handle=0x%p)", err, hProcess);
-		LoggerView::AddLog(LoggerView::UserModeLog, msg);
+		LoggerView::AddLog(LoggerView::UserModeLog, "%s", msg.GetString());
 	}
 }
 
 SymbolHelper::SymbolHelper() {
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	_hProcess = GetCurrentProcess();
 	InitSymbolEngine(_hProcess, _initialized);
 }
 
 SymbolHelper::SymbolHelper(HANDLE customHandle) {
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	_hProcess = customHandle;
 	InitSymbolEngine(_hProcess, _initialized);
 }
 
 SymbolHelper::~SymbolHelper() {
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	if (_initialized) {
 		SymCleanup(_hProcess);
 	}
@@ -614,6 +620,9 @@ bool SymbolHelper::LoadSymbolsForModule(LoadedModuleInfo& module) {
 		}
 	}
 
+	// File parsing/downloads above are independent of DbgHelp. Only hold its
+	// process-wide lock while using the engine, so other helpers stay responsive.
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	auto base = SymLoadModuleExW(
 		_hProcess, nullptr, imagePath.c_str(), nullptr,
 		module.BaseAddress, module.ImageSize, nullptr, 0
@@ -629,7 +638,7 @@ bool SymbolHelper::LoadSymbolsForModule(LoadedModuleInfo& module) {
 		}
 		CStringA msg;
 		msg.Format("SymLoadModuleEx failed for %ws: 0x%08X", module.Name.c_str(), err);
-		LoggerView::AddLog(LoggerView::UserModeLog, msg);
+		LoggerView::AddLog(LoggerView::UserModeLog, "%s", msg.GetString());
 		module.Loading = false;
 		module.SymbolStatus = L"Failed to load";
 		return false;
@@ -650,7 +659,7 @@ bool SymbolHelper::LoadSymbolsForModule(LoadedModuleInfo& module) {
 		diagMsg.Format("Symbol diag for %ws: SymType=%d, PDB='%ws', ImageName='%ws', LoadedImageName='%ws'",
 			module.Name.c_str(), (int)modInfo.SymType,
 			modInfo.LoadedPdbName, modInfo.ImageName, modInfo.LoadedImageName);
-		LoggerView::AddLog(LoggerView::UserModeLog, diagMsg);
+		LoggerView::AddLog(LoggerView::UserModeLog, "%s", diagMsg.GetString());
 	}
 
 	module.SymbolsLoaded = true;
@@ -658,11 +667,12 @@ bool SymbolHelper::LoadSymbolsForModule(LoadedModuleInfo& module) {
 
 	CStringA msg;
 	msg.Format("Symbols loaded for %ws: %ws", module.Name.c_str(), module.SymbolStatus.c_str());
-	LoggerView::AddLog(LoggerView::UserModeLog, msg);
+	LoggerView::AddLog(LoggerView::UserModeLog, "%s", msg.GetString());
 	return true;
 }
 
 bool SymbolHelper::LoadSymbolsFromPdb(const std::wstring& pdbPath, const wchar_t* moduleName, DWORD64 baseAddress, DWORD imageSize) {
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	if (!_initialized)
 		return false;
 
@@ -676,7 +686,7 @@ bool SymbolHelper::LoadSymbolsFromPdb(const std::wstring& pdbPath, const wchar_t
 	if (base == 0 && GetLastError() != ERROR_SUCCESS) {
 		CStringA msg;
 		msg.Format("SymLoadModuleEx failed for PDB '%ws': 0x%08X", pdbPath.c_str(), GetLastError());
-		LoggerView::AddLog(LoggerView::UserModeLog, msg);
+		LoggerView::AddLog(LoggerView::UserModeLog, "%s", msg.GetString());
 		return false;
 	}
 
@@ -710,11 +720,13 @@ bool SymbolHelper::LoadSymbolsFromPdb(const std::wstring& pdbPath, const wchar_t
 }
 
 void SymbolHelper::UnloadModule(DWORD64 baseAddress) {
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	if (_initialized)
 		SymUnloadModule64(_hProcess, baseAddress);
 }
 
 ULONG SymbolHelper::GetStructMemberOffset(DWORD64 moduleBase, const wchar_t* typeName, const wchar_t* memberName) {
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	if (!_initialized)
 		return (ULONG)-1;
 
@@ -776,6 +788,7 @@ ULONG SymbolHelper::GetStructMemberOffset(DWORD64 moduleBase, const wchar_t* typ
 }
 
 DWORD64 SymbolHelper::GetSymbolAddressFromName(DWORD64 moduleBase, const wchar_t* symbolName) {
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	if (!_initialized)
 		return 0;
 
@@ -799,6 +812,7 @@ DWORD64 SymbolHelper::GetSymbolAddressFromName(DWORD64 moduleBase, const wchar_t
 }
 
 bool SymbolHelper::GetSymbolNameFromAddress(DWORD64 address, std::string& nameOut, DWORD64& displacementOut) {
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	nameOut.clear();
 	displacementOut = 0;
 	if (!_initialized || address == 0)
@@ -826,6 +840,7 @@ bool SymbolHelper::GetSymbolNameFromAddress(DWORD64 address, std::string& nameOu
 }
 
 ULONG SymbolHelper::GetStructSize(DWORD64 moduleBase, const wchar_t* typeName) {
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	if (!_initialized)
 		return 0;
 
@@ -849,6 +864,7 @@ ULONG SymbolHelper::GetStructSize(DWORD64 moduleBase, const wchar_t* typeName) {
 }
 
 std::vector<SymbolEntry> SymbolHelper::EnumerateSymbols(const LoadedModuleInfo& module) {
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	std::vector<SymbolEntry> symbols;
 	if (!_initialized || !module.SymbolsLoaded)
 		return symbols;
@@ -864,12 +880,13 @@ std::vector<SymbolEntry> SymbolHelper::EnumerateSymbols(const LoadedModuleInfo& 
 
 	CStringA msg;
 	msg.Format("Enumerated %zu symbols from %ws", symbols.size(), module.Name.c_str());
-	LoggerView::AddLog(LoggerView::UserModeLog, msg);
+	LoggerView::AddLog(LoggerView::UserModeLog, "%s", msg.GetString());
 
 	return symbols;
 }
 
 std::vector<SymbolEntry> SymbolHelper::EnumerateTypes(const LoadedModuleInfo& module) {
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	std::vector<SymbolEntry> symbols;
 	if (!_initialized || !module.SymbolsLoaded)
 		return symbols;
@@ -934,6 +951,7 @@ std::vector<SymbolEntry> SymbolHelper::EnumerateTypes(const LoadedModuleInfo& mo
 }
 
 std::vector<TypeMemberEntry> SymbolHelper::EnumerateTypeMembers(DWORD64 moduleBase, const wchar_t* typeName) {
+	std::lock_guard<std::recursive_mutex> lock(s_dbgHelpMutex);
 	std::vector<TypeMemberEntry> members;
 	if (!_initialized)
 		return members;

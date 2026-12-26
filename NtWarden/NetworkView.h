@@ -5,6 +5,7 @@
 #include "ProcessInfo.h"
 #include "ViewBase.h"
 #include <future>
+#include "TargetToken.h"
 #include "WinSysProtocol.h"
 
 class NetworkView : public ViewBase {
@@ -13,6 +14,8 @@ public:
 
 	void BuildWindow();
 	void RefreshNow();
+	void ResetForTargetChange();
+	void PollAsyncResults();
 
 private:
 	void BuildToolBar();
@@ -26,8 +29,14 @@ private:
 	static uint16_t FormatPort(DWORD port);
 
 private:
-	WinSys::ActiveConnectionTracker _tracker;
-	WinSys::ProcessManager _pm;
+	struct QueryState { WinSys::ActiveConnectionTracker Tracker; std::unique_ptr<WinSys::ProcessManager> Processes; };
+	std::shared_ptr<QueryState> _worker = std::make_shared<QueryState>();
+	struct LocalSnapshot {
+		std::vector<std::shared_ptr<WinSys::Connection>> Connections;
+		std::unordered_map<DWORD,std::wstring> Names;
+	};
+	std::vector<std::shared_ptr<WinSys::Connection>> _localConnections;
+	std::future<TargetResult<LocalSnapshot>> _localFuture;
 	std::unordered_map<DWORD, std::wstring> _processNames;
 	const ImGuiTableColumnSortSpecs* _specs{ nullptr };
 	WinSys::ConnectionType _trackingFlags{ WinSys::ConnectionType::All };
@@ -37,6 +46,6 @@ private:
 	std::vector<std::shared_ptr<WinSys::Connection>> _remoteConnections;
 
 	// Async remote fetch
-	std::future<std::vector<ConnectionNet>> _remoteFuture;
+	std::future<TargetResult<std::vector<ConnectionNet>>> _remoteFuture;
 	bool _remoteFetchPending = false;
 };

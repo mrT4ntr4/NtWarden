@@ -7297,6 +7297,20 @@ bool ImGui::Begin(const char* name, bool* p_open, ImGuiWindowFlags flags)
 		window->ScrollMax.y = ImMax(0.0f, window->ContentSize.y + window->WindowPadding.y * 2.0f - window->InnerRect.GetHeight());
 
 		// Apply scrolling
+        if (window->WheelScrollYActive)
+        {
+            if (window->ScrollTarget.y < FLT_MAX || !(flags & ImGuiWindowFlags_SmoothWheelY))
+                window->WheelScrollYActive = false;
+            else
+            {
+                const float duration = 0.10f;
+                const float elapsed = (float)(g.Time - window->WheelScrollYStartTime) + ImMin(g.IO.DeltaTime, 1.0f / 60.0f);
+                const float progress = ImSaturate(elapsed / duration);
+                const float target = ImClamp(window->WheelScrollYTarget, 0.0f, window->ScrollMax.y);
+                window->Scroll.y = ImLerp(window->WheelScrollYStart, target, progress * (2.0f - progress));
+                window->WheelScrollYActive = progress < 1.0f;
+            }
+        }
 		window->Scroll = CalcNextScrollFromScrollTargetAndClamp(window);
 		window->ScrollTarget = ImVec2(FLT_MAX, FLT_MAX);
 		window->DecoInnerSizeX1 = window->DecoInnerSizeY1 = 0.0f;
@@ -9578,7 +9592,16 @@ void ImGui::UpdateMouseWheel()
 				LockWheelingWindow(window, wheel.y);
 				float max_step = window->InnerRect.GetHeight() * 0.67f;
 				float scroll_step = ImTrunc(ImMin(5 * window->CalcFontSize(), max_step));
-				SetScrollY(window, window->Scroll.y - wheel.y * scroll_step);
+                if (window->Flags & ImGuiWindowFlags_SmoothWheelY)
+                {
+                    const float previous_target = window->WheelScrollYActive ? window->WheelScrollYTarget : window->Scroll.y;
+                    window->WheelScrollYStart = window->Scroll.y;
+                    window->WheelScrollYTarget = ImClamp(previous_target - wheel.y * scroll_step, 0.0f, window->ScrollMax.y);
+                    window->WheelScrollYStartTime = g.Time;
+                    window->WheelScrollYActive = true;
+                }
+                else
+                    SetScrollY(window, window->Scroll.y - wheel.y * scroll_step);
 				g.WheelingWindowScrolledFrame = g.FrameCount;
 			}
 		}

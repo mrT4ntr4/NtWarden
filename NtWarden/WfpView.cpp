@@ -7,7 +7,7 @@
 #include "Utils.h"
 
 static ImGuiTableFlags table_flags =
-	ImGuiTableFlags_ScrollX |
+	ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths |
 	ImGuiTableFlags_ScrollY |
 	ImGuiTableFlags_BordersV |
 	ImGuiTableFlags_BordersOuterH |
@@ -29,28 +29,26 @@ static const char* ActionTypeToString(unsigned long action) {
 void WfpView::RefreshFilters() {
 	if (_filtersLoading) return;
 	_filtersLoading = true;
-	_filtersFuture = std::async(std::launch::async, []() -> std::vector<WFP_FILTER_ENTRY> {
-		std::vector<WFP_FILTER_ENTRY> filters;
-		if (RemoteClient::IsConnected())
-			filters = RemoteClient::GetWfpFilters();
-		else
-			DriverHelper::EnumWfpFilters(filters);
-	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu WFP filters", filters.size());
-		return filters;
+	auto target = TargetToken::Capture();
+	_filtersFuture = std::async(std::launch::async, [target]() {
+		TargetResult<std::vector<WFP_FILTER_ENTRY>> result{ target };
+		if (!target.IsCurrent()) return result;
+		if (target.Remote) { result.Value = RemoteClient::GetWfpFilters(); result.Succeeded = RemoteClient::LastRequestSucceeded(); }
+		else result.Succeeded = DriverHelper::EnumWfpFilters(result.Value);
+		return result;
 	});
 }
 
 void WfpView::RefreshCallouts() {
 	if (_calloutsLoading) return;
 	_calloutsLoading = true;
-	_calloutsFuture = std::async(std::launch::async, []() -> std::vector<WFP_CALLOUT_ENTRY> {
-		std::vector<WFP_CALLOUT_ENTRY> callouts;
-		if (RemoteClient::IsConnected())
-			callouts = RemoteClient::GetWfpCallouts();
-		else
-			DriverHelper::EnumWfpCallouts(callouts);
-	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu WFP callouts", callouts.size());
-		return callouts;
+	auto target = TargetToken::Capture();
+	_calloutsFuture = std::async(std::launch::async, [target]() {
+		TargetResult<std::vector<WFP_CALLOUT_ENTRY>> result{ target };
+		if (!target.IsCurrent()) return result;
+		if (target.Remote) { result.Value = RemoteClient::GetWfpCallouts(); result.Succeeded = RemoteClient::LastRequestSucceeded(); }
+		else result.Succeeded = DriverHelper::EnumWfpCallouts(result.Value);
+		return result;
 	});
 }
 
@@ -59,20 +57,32 @@ void WfpView::RefreshNow() {
 	RefreshCallouts();
 }
 
-void WfpView::BuildWindow() {
+void WfpView::PollAsyncResults() {
 	if (_filtersLoading && _filtersFuture.valid() &&
 		_filtersFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_filters = _filtersFuture.get();
+		auto result = _filtersFuture.get();
+		_filtersLoading = false;
+		if (result.CanPublish()) {
+		_filters = std::move(result.Value);
 		_filtersLoaded = true;
 		_filtersLoading = false;
+		}
 	}
 	if (_calloutsLoading && _calloutsFuture.valid() &&
 		_calloutsFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		_callouts = _calloutsFuture.get();
+		auto result = _calloutsFuture.get();
+		_calloutsLoading = false;
+		if (result.CanPublish()) {
+		_callouts = std::move(result.Value);
 		_calloutsLoaded = true;
 		_calloutsLoading = false;
+		}
 	}
 
+}
+
+void WfpView::BuildWindow() {
+	PollAsyncResults();
 	if (ImGui::BeginTabBar("##WfpTabs")) {
 		if (ImGui::BeginTabItem("Filters")) {
 			BuildFiltersTab();
@@ -101,11 +111,11 @@ void WfpView::BuildFiltersTab() {
 	if (ImGui::BeginTable("WfpFiltersTable", 6, table_flags, ImVec2(0.0f, TEXT_BASE_HEIGHT * 20))) {
 		ImGui::TableSetupScrollFreeze(0, 1);
 		ImGui::TableSetupColumn("Filter ID", ImGuiTableColumnFlags_WidthFixed, 100.0f);
-		ImGui::TableSetupColumn("Display Name", ImGuiTableColumnFlags_WidthStretch);
-		ImGui::TableSetupColumn("Layer", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Display Name", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Layer", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 220.0f);
 		ImGui::TableSetupColumn("Flags", ImGuiTableColumnFlags_WidthFixed, 80.0f);
-		ImGui::TableSetupColumn("Provider", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Provider", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableHeadersRow();
 
 		ImGuiListClipper clipper;
@@ -165,14 +175,14 @@ void WfpView::BuildCalloutsTab() {
 
 	if (ImGui::BeginTable("WfpCalloutsTable", 8, table_flags, ImVec2(0.0f, TEXT_BASE_HEIGHT * 20))) {
 		ImGui::TableSetupScrollFreeze(0, 1);
-		ImGui::TableSetupColumn("Callout ID", ImGuiTableColumnFlags_WidthFixed, 100.0f);
-		ImGui::TableSetupColumn("Display Name", ImGuiTableColumnFlags_WidthStretch);
-		ImGui::TableSetupColumn("Layer", ImGuiTableColumnFlags_WidthStretch);
-		ImGui::TableSetupColumn("Classify Fn", ImGuiTableColumnFlags_WidthFixed, 160.0f);
-		ImGui::TableSetupColumn("Notify Fn", ImGuiTableColumnFlags_WidthFixed, 160.0f);
-		ImGui::TableSetupColumn("Flow Delete Fn", ImGuiTableColumnFlags_WidthFixed, 160.0f);
-		ImGui::TableSetupColumn("Flags", ImGuiTableColumnFlags_WidthFixed, 80.0f);
-		ImGui::TableSetupColumn("Provider", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Callout ID", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Display Name", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Layer", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Classify Fn", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Notify Fn", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Flow Delete Fn", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Flags", ImGuiTableColumnFlags_WidthFixed);
+		ImGui::TableSetupColumn("Provider", ImGuiTableColumnFlags_WidthFixed);
 		ImGui::TableHeadersRow();
 
 		ImGuiListClipper clipper;
@@ -223,3 +233,5 @@ void WfpView::BuildCalloutsTab() {
 		ImGui::EndTable();
 	}
 }
+
+void WfpView::ResetForTargetChange() { _filters.clear(); _callouts.clear(); _filtersLoaded = _calloutsLoaded = false; }

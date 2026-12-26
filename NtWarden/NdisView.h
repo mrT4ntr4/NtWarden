@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ViewBase.h"
+#include "TargetToken.h"
+#include <future>
 #include <vector>
 
 class NdisView : public ViewBase {
@@ -8,6 +10,8 @@ public:
 	NdisView();
 
 	void BuildWindow();
+	void ResetForTargetChange();
+	void PollAsyncResults();
 	void RefreshNow();
 
 private:
@@ -23,6 +27,12 @@ private:
 	};
 
 	void Refresh();
+	struct Snapshot { std::vector<AdapterInfo> _adapters; };
+	static TargetResult<Snapshot> Collect(TargetToken target);
+	bool _started{false};
+	std::future<TargetResult<Snapshot>> _refreshFuture;
+	bool _refreshFailed=false;
+	bool _refreshRequested=false;
 	void BuildToolBar();
 	void BuildTable();
 

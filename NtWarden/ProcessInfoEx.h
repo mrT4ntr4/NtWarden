@@ -28,7 +28,7 @@ public:
 		Failed,
 	};
 
-	ProcessInfoEx(WinSys::ProcessInfo* pi) : _pi(pi) {}
+	ProcessInfoEx(WinSys::ProcessInfo* pi) : _pi(std::make_shared<WinSys::ProcessInfo>(*pi)) {}
 
 	bool IsNew() const {
 		return _isNew;
@@ -38,8 +38,8 @@ public:
 		return _isTerminated;
 	}
 
-	std::pair<const ImVec4&, const ImVec4&> GetColors(WinSys::ProcessManager& pm) const;
-	ProcessAttributes GetAttributes(WinSys::ProcessManager& pm) const;
+	std::pair<ImVec4, ImVec4> GetColors() const;
+	ProcessAttributes GetAttributes() const;
 	const std::wstring& UserName() const;
 
 	bool Update();
@@ -51,12 +51,26 @@ public:
 		return _iconState;
 	}
 
+	void Rebind(std::shared_ptr<const WinSys::ProcessInfo> process) { _pi=std::move(process); }
+	void SetParentIsServices(bool value) { _parentIsServices=value; }
+	static void ShutdownWorkersAndIcons();
+	static void InvalidateIconCache();
+	void ResetMetadata();
+	struct GeneralDetails {
+		bool Available=false,Elevated=false,Wow64=false,Managed=false,Immersive=false;
+		std::wstring CommandLine;
+		int Integrity=0,Priority=0,MemoryPriority=0,IoPriority=0;
+		unsigned char Protection=0;
+	};
+	const GeneralDetails* Details() const;
 	bool Filtered{ false };
 
 	struct IconTaskState;
 
 private:
 	struct MetadataTaskState;
+	struct GeneralTaskState;
+	mutable std::shared_ptr<GeneralTaskState> _generalTask;
 
 	void StartMetadataLoad(bool parentIsServices) const;
 	void ConsumeMetadataResult() const;
@@ -65,11 +79,13 @@ private:
 	mutable std::shared_ptr<IconTaskState> _iconFallbackTask;
 	mutable std::shared_ptr<MetadataTaskState> _metadataTask;
 	DWORD64 _expiryTime;
-	WinSys::ProcessInfo* _pi;
+	std::shared_ptr<const WinSys::ProcessInfo> _pi;
 	mutable std::wstring _executablePath;
 	mutable ProcessAttributes _attributes = ProcessAttributes::NotComputed;
 	mutable std::wstring _username;
 	mutable IconLoadState _iconState = IconLoadState::NotRequested;
+	bool _parentIsServices{false};
+	mutable bool _metadataComplete{false};
 	bool _isNew : 1 = false, _isTerminated : 1 = false;
 };
 

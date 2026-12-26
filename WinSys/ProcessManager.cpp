@@ -1,4 +1,5 @@
 #include "pch.h"
+#include <mutex>
 #include "ProcessManager.h"
 #include "Keys.h"
 #include "ProcessInfo.h"
@@ -8,6 +9,29 @@
 #pragma comment(lib, "ntdll")
 
 using namespace WinSys;
+
+namespace {
+	// Keep the existing trailing-storage contract, with matching allocation/deallocation.
+	template<typename T> std::shared_ptr<T> MakeInfo(size_t extraBytes) {
+		if (extraBytes == 0)
+			return std::make_shared<T>();
+		if (extraBytes > SIZE_MAX - sizeof(T))
+			throw std::bad_array_new_length();
+		auto storage = ::operator new(sizeof(T) + extraBytes);
+		T* object;
+		try {
+			object = new (storage) T();
+		}
+		catch (...) {
+			::operator delete(storage);
+			throw;
+		}
+		return std::shared_ptr<T>(object, [](T* value) {
+			value->~T();
+			::operator delete(value);
+		});
+	}
+}
 
 struct ProcessManager::Impl {
 	using ProcessMap = std::unordered_map<ProcessOrThreadKey, std::shared_ptr<ProcessInfo>>;
@@ -31,15 +55,19 @@ struct ProcessManager::Impl {
 
 	LARGE_INTEGER _prevTicks{};
 	LARGE_INTEGER _perfFrequency{};
+	bool _lastEnumerationSucceeded{ false };
 	static uint32_t _totalProcessors;
 	static bool _isElevated;
 
 	Impl() {
 		::QueryPerformanceFrequency(&_perfFrequency);
-		if (_totalProcessors == 0) {
+		// Independent view workers may construct their private managers together.
+		static std::once_flag systemInitialized;
+		std::call_once(systemInitialized,[] {
 			_totalProcessors = ::GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-			_isElevated = Process::OpenById(::GetCurrentProcessId())->IsElevated();
-		}
+			auto process=Process::OpenById(::GetCurrentProcessId());
+			_isElevated = process && process->IsElevated();
+		});
 	}
 
 	size_t EnumProcesses(bool includeThreads, uint32_t pid, size_t extraProcessBytes, size_t extraThreadBytes);
@@ -142,6 +170,10 @@ size_t ProcessManager::EnumProcesses() {
 	return _impl->EnumProcesses(false, 0, 0, 0);
 }
 
+bool ProcessManager::LastEnumerationSucceeded() const noexcept {
+	return _impl->_lastEnumerationSucceeded;
+}
+
 std::shared_ptr<ThreadInfo> ProcessManager::GetThreadInfo(int index) const {
 	return _impl->GetThreadInfo(index);
 }
@@ -176,6 +208,39 @@ size_t ProcessManager::EnumProcessesAndThreads(uint32_t pid, size_t extraBytesPr
 }
 
 size_t ProcessManager::Impl::EnumProcesses(bool includeThreads, uint32_t pid, size_t extraBytesProcess, size_t extraBytesThread) {
+	_newProcesses.clear();
+	_terminatedProcesses.clear();
+	_newThreads.clear();
+	_terminatedThreads.clear();
+	_lastEnumerationSucceeded = false;
+
+	// Query completely before touching the published snapshot or its timing baseline.
+	constexpr ULONG maxSize = 256 * 1024 * 1024;
+	ULONG size = 1 << 22;
+	std::unique_ptr<BYTE[]> buffer;
+	LARGE_INTEGER ticks{};
+	const bool extended = _isElevated;
+	for (unsigned attempt = 0; attempt < 4; ++attempt) {
+		buffer = std::make_unique<BYTE[]>(size);
+		ULONG len = 0;
+		::QueryPerformanceCounter(&ticks);
+		auto status = NtQuerySystemInformation(extended ? SystemFullProcessInformation : SystemProcessInformation,
+			buffer.get(), size, &len);
+		if (NT_SUCCESS(status)) {
+			_lastEnumerationSucceeded = true;
+			break;
+		}
+		if (status != STATUS_INFO_LENGTH_MISMATCH && status != STATUS_BUFFER_TOO_SMALL)
+			break;
+		const auto nextSize = (std::max)(static_cast<uint64_t>(len), static_cast<uint64_t>(size) * 2);
+		if (nextSize > maxSize)
+			break;
+		size = static_cast<ULONG>(nextSize);
+	}
+	if (!_lastEnumerationSucceeded)
+		return _processes.size();
+	auto delta = ticks.QuadPart - _prevTicks.QuadPart;
+
 	std::vector<std::shared_ptr<ProcessInfo>> processes;
 	processes.reserve(_processes.empty() ? 256 : _processes.size() + 10);
 	ProcessMap processesByKey;
@@ -183,39 +248,16 @@ size_t ProcessManager::Impl::EnumProcesses(bool includeThreads, uint32_t pid, si
 	_processesById.clear();
 	_processesById.reserve(_processes.capacity());
 
-	_newProcesses.clear();
-
 	ThreadMap threadsByKey;
 	if (includeThreads) {
 		threadsByKey.reserve(1024);
-		_newThreads.clear();
 		if (_threads.empty())
 			_newThreads.reserve(1024);
 		_threads.clear();
 		_threadsById.clear();
 	}
 
-	int size = 1 << 22;
-	auto buffer = std::make_unique<BYTE[]>(size);
-	ULONG len;
-
-	// get timing info as close as possible to the API call
-
-	LARGE_INTEGER ticks;
-	::QueryPerformanceCounter(&ticks);
-	auto delta = ticks.QuadPart - _prevTicks.QuadPart;
-
-	NTSTATUS status;
-	bool extended;
-	if (_isElevated) {
-		status = NtQuerySystemInformation(SystemFullProcessInformation, buffer.get(), size, &len);
-		extended = true;
-	}
-	else {
-		extended = false;
-		status = NtQuerySystemInformation(SystemProcessInformation, buffer.get(), size, &len);
-	}
-	if (NT_SUCCESS(status)) {
+	{
 		auto p = reinterpret_cast<SYSTEM_PROCESS_INFORMATION*>(buffer.get());
 
 		for (;;) {
@@ -309,28 +351,27 @@ std::shared_ptr<ProcessInfo> ProcessManager::Impl::BuildProcessInfo(
 	const SYSTEM_PROCESS_INFORMATION* info, bool includeThreads, ThreadMap& threadsByKey, int64_t delta, std::shared_ptr<ProcessInfo> pi,
 	size_t extraBytesProcess, size_t extraBytesThread, bool extended) {
 	if (pi == nullptr) {
-		if (extraBytesProcess > 0) {
-			auto size = sizeof(ProcessInfo) + extraBytesProcess;
-			auto buffer = new char[size];
-			pi.reset(new (buffer) ProcessInfo);
-		}
-		else {
-			pi = std::make_shared<ProcessInfo>();
-		}
+		pi = MakeInfo<ProcessInfo>(extraBytesProcess);
 		pi->Id = HandleToULong(info->UniqueProcessId);
 		pi->SessionId = info->SessionId;
 		pi->CreateTime = info->CreateTime.QuadPart;
 		pi->Key.Created = pi->CreateTime;
 		pi->Key.Id = pi->Id;
 		pi->ParentId = HandleToULong(info->InheritedFromUniqueProcessId);
-		pi->ClearThreads();
 		auto name = info->UniqueProcessId == 0 ? L"(Idle)" : std::wstring(info->ImageName.Buffer, info->ImageName.Length / sizeof(WCHAR));
 		if (extended && info->UniqueProcessId) {
 			auto ext = (SYSTEM_PROCESS_INFORMATION_EXTENSION*)((BYTE*)info + 
 				FIELD_OFFSET(SYSTEM_PROCESS_INFORMATION, Threads) + sizeof(SYSTEM_EXTENDED_THREAD_INFORMATION) * info->NumberOfThreads);
 			pi->JobObjectId = ext->JobObjectId;
 			auto index = name.rfind(L'\\');
-			::memcpy(pi->UserSid, (BYTE*)info + ext->UserSidOffset, sizeof(pi->UserSid));
+			if (ext->UserSidOffset != 0) {
+				auto sid = reinterpret_cast<PSID>((BYTE*)ext + ext->UserSidOffset);
+				if (::IsValidSid(sid)) {
+					auto sidSize = ::GetLengthSid(sid);
+					if (sidSize <= sizeof(pi->UserSid))
+						::memcpy(pi->UserSid, sid, sidSize);
+				}
+			}
 			pi->_processName = index == std::wstring::npos ? name : name.substr(index + 1);
 			pi->_nativeImagePath = name;
 			if (ext->PackageFullNameOffset > 0) {
@@ -353,6 +394,7 @@ std::shared_ptr<ProcessInfo> ProcessManager::Impl::BuildProcessInfo(
 	pi->PeakVirtualSize = info->PeakVirtualSize;
 	pi->VirtualSize = info->VirtualSize;
 	pi->WorkingSetSize = info->WorkingSetSize;
+	pi->WorkingSetPrivateSize = info->WorkingSetPrivateSize.QuadPart;
 	pi->PeakWorkingSetSize = info->PeakWorkingSetSize;
 	pi->PagefileUsage = info->PagefileUsage;
 	pi->OtherOperationCount = info->OtherOperationCount.QuadPart;
@@ -371,13 +413,13 @@ std::shared_ptr<ProcessInfo> ProcessManager::Impl::BuildProcessInfo(
 	pi->PrivatePageCount = info->PrivatePageCount;
 
 	if (includeThreads && pi->Id > 0) {
+		pi->ClearThreads();
 		auto threadCount = info->NumberOfThreads;
 		for (ULONG i = 0; i < threadCount; i++) {
-			auto tinfo = (SYSTEM_EXTENDED_THREAD_INFORMATION*)info->Threads + i;
-			auto& baseInfo = tinfo->ThreadInfo;
+			auto tinfo = extended ? reinterpret_cast<const SYSTEM_EXTENDED_THREAD_INFORMATION*>(info->Threads) + i : nullptr;
+			auto& baseInfo = extended ? tinfo->ThreadInfo : info->Threads[i];
 			ProcessOrThreadKey key = { baseInfo.CreateTime.QuadPart, HandleToULong(baseInfo.ClientId.UniqueThread) };
 			std::shared_ptr<ThreadInfo> thread;
-			std::shared_ptr<ThreadInfo> ti2;
 			bool newobject = true;
 			int64_t cpuTime;
 			if (auto it = _threadsByKey.find(key); it != _threadsByKey.end()) {
@@ -386,21 +428,18 @@ std::shared_ptr<ProcessInfo> ProcessManager::Impl::BuildProcessInfo(
 				newobject = false;
 			}
 			if (newobject) {
-				if(extraBytesThread == 0)
-					thread = std::make_shared<ThreadInfo>();
-				else {
-					auto buffer = new char[sizeof(ThreadInfo) + extraBytesThread];
-					thread.reset(new (buffer) ThreadInfo);
-				}
+				thread = MakeInfo<ThreadInfo>(extraBytesThread);
 				thread->_processName = pi->GetImageName();
 				thread->Id = HandleToULong(baseInfo.ClientId.UniqueThread);
 				thread->ProcessId = HandleToULong(baseInfo.ClientId.UniqueProcess);
 				thread->CreateTime = baseInfo.CreateTime.QuadPart;
 				thread->StartAddress = baseInfo.StartAddress;
-				thread->StackBase = tinfo->StackBase;
-				thread->StackLimit = tinfo->StackLimit;
-				thread->Win32StartAddress = tinfo->Win32StartAddress;
-				thread->TebBase = tinfo->TebBase;
+				if (extended) {
+					thread->StackBase = tinfo->StackBase;
+					thread->StackLimit = tinfo->StackLimit;
+					thread->Win32StartAddress = tinfo->Win32StartAddress;
+					thread->TebBase = tinfo->TebBase;
+				}
 				thread->Key = key;
 			}
 			thread->KernelTime = baseInfo.KernelTime.QuadPart;
@@ -410,6 +449,7 @@ std::shared_ptr<ProcessInfo> ProcessManager::Impl::BuildProcessInfo(
 			thread->ThreadState = (ThreadState)baseInfo.ThreadState;
 			thread->WaitReason = (WaitReason)baseInfo.WaitReason;
 			thread->WaitTime = baseInfo.WaitTime;
+			thread->ContextSwitches = baseInfo.ContextSwitches;
 
 			pi->AddThread(thread);
 

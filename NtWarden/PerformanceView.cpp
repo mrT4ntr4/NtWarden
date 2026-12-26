@@ -6,6 +6,10 @@
 #include <pdhmsg.h>
 #include <algorithm>
 #include <vector>
+#include "RenderPolicy.h"
+#include "TargetToken.h"
+#include "LoggerView.h"
+#include <future>
 
 #pragma comment(lib, "Iphlpapi.lib")
 #pragma comment(lib, "Pdh.lib")
@@ -351,42 +355,71 @@ float PerformanceView::GetCPULoad()
 		PerformanceView::FileTimeToInt64(userTime)) : -1.0f;
 }
 
-float cpu_load = PerformanceView::GetCPULoad() * 100.0f;
-float ram_usage = 0.0f;
-float gpu_usage = 0.0f;
-float network_usage = 0.0f;
-float maxval = 1.0f;
+namespace {
+ struct LocalSampler {
+  GpuUsageSampler Gpu;
+  NetworkUsageSampler Network;
+  ULONG64 LastIdle=0,LastTotal=0;
+  std::string CpuName,GpuName;
+  PerformanceSnapshotNet Sample(bool& ok) {
+   PerformanceSnapshotNet result{};
+   FILETIME idle{},kernel{},user{}; MEMORYSTATUSEX memory{}; memory.dwLength=sizeof(memory);
+   ok=::GetSystemTimes(&idle,&kernel,&user) && ::GlobalMemoryStatusEx(&memory);
+   if(!ok) return result;
+   auto currentIdle=PerformanceView::FileTimeToInt64(idle);
+   auto currentTotal=PerformanceView::FileTimeToInt64(kernel)+PerformanceView::FileTimeToInt64(user);
+   auto delta=currentTotal-LastTotal;
+   result.CpuUsage=LastTotal && delta ? 100.0f*(1.0f-static_cast<float>(currentIdle-LastIdle)/delta) : 0;
+   LastIdle=currentIdle; LastTotal=currentTotal;
+   result.MemoryUsage=static_cast<float>(memory.dwMemoryLoad); result.TotalPhysicalBytes=memory.ullTotalPhys;
+   result.GpuUsage=Gpu.Sample(); result.NetworkMbps=Network.SampleMbps(); result.UptimeSeconds=::GetTickCount64()/1000;
+   if(CpuName.empty()) { CpuName=GetCpuName(); GpuName=GetGpuName(); }
+   strncpy_s(result.CpuName,CpuName.c_str(),_TRUNCATE); strncpy_s(result.GpuName,GpuName.c_str(),_TRUNCATE);
+   return result;
+  }
+ };
+ struct PerformanceState {
+  ScrollingBuffer Cpu,Ram,Gpu,Network;
+  PerformanceSnapshotNet Snapshot{};
+  std::shared_ptr<LocalSampler> Local=std::make_shared<LocalSampler>();
+  std::future<TargetResult<PerformanceSnapshotNet>> Pending;
+  UiDeadline SampleDeadline;
+  UiDeadline::Clock::time_point Started=UiDeadline::Clock::now();
+ };
+ PerformanceState& Performance() { static PerformanceState state; return state; }
+ float SampleTime() { return std::chrono::duration<float>(UiDeadline::Clock::now()-Performance().Started).count(); }
+}
+void PerformanceView::ResetForTargetChange() {
+ auto& state=Performance(); state.Cpu.Erase(); state.Ram.Erase(); state.Gpu.Erase(); state.Network.Erase();
+ state.Snapshot={}; state.Local=std::make_shared<LocalSampler>(); state.SampleDeadline.Reset(); state.Started=UiDeadline::Clock::now();
+}
+void PerformanceView::PollAsyncResults() {
+ auto& state=Performance();
+ if(state.Pending.valid() && state.Pending.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=state.Pending.get(); if(result.CanPublish()) {
+   state.Snapshot=result.Value; auto t=SampleTime();
+   state.Cpu.AddPoint(t,result.Value.CpuUsage); state.Ram.AddPoint(t,result.Value.MemoryUsage);
+   state.Gpu.AddPoint(t,result.Value.GpuUsage); state.Network.AddPoint(t,result.Value.NetworkMbps);
+  }} catch(const std::exception& error) { LoggerView::AddLog(LoggerView::UserModeLog,"Performance sample failed: %s",error.what()); }
+ }
+ if(state.Pending.valid() || !state.SampleDeadline.Take(UiDeadline::Clock::now(),std::chrono::seconds(1))) return;
+ auto target=TargetToken::Capture(); auto local=state.Local;
+ state.Pending=std::async(std::launch::async,[target,local] {
+  TargetResult<PerformanceSnapshotNet> result{target}; if(!target.IsCurrent()) return result;
+  if(target.Remote) { result.Succeeded=RemoteClient::GetPerformanceSnapshot(result.Value); result.Succeeded=result.Succeeded && RemoteClient::LastRequestSucceeded(); }
+  else result.Value=local->Sample(result.Succeeded);
+  WakeUi(); return result;
+ });
+}
+void PerformanceView::Shutdown() { auto& state=Performance(); if(state.Pending.valid()) { state.Pending.wait(); state.Pending={}; } state.Local.reset(); }
 
 void PerformanceView::RenderPerfWindow(bool compact) {
-	if (RemoteClient::IsConnected()) {
-		static ScrollingBuffer remoteCpuData, remoteRamData, remoteGpuData, remoteNetworkData;
-		static PerformanceSnapshotNet snapshot{};
-		static float remoteCpu = 0.0f, remoteRam = 0.0f, remoteGpu = 0.0f, remoteNetwork = 0.0f;
-		static float remoteT = 0.0f;
-		static float remoteMax = 1.0f;
-
-		remoteT += ImGui::GetIO().DeltaTime;
-		if (remoteT < 1.0f) {
-			remoteCpuData.AddPoint(remoteT, remoteCpu);
-			remoteRamData.AddPoint(remoteT, remoteRam);
-			remoteGpuData.AddPoint(remoteT, remoteGpu);
-			remoteNetworkData.AddPoint(remoteT, remoteNetwork);
-		}
-
-		if (remoteT > remoteMax) {
-			PerformanceSnapshotNet latest{};
-			if (RemoteClient::GetPerformanceSnapshot(latest))
-				snapshot = latest;
-			remoteCpu = snapshot.CpuUsage;
-			remoteRam = snapshot.MemoryUsage;
-			remoteGpu = snapshot.GpuUsage;
-			remoteNetwork = snapshot.NetworkMbps;
-			remoteCpuData.AddPoint(remoteT, remoteCpu);
-			remoteRamData.AddPoint(remoteT, remoteRam);
-			remoteGpuData.AddPoint(remoteT, remoteGpu);
-			remoteNetworkData.AddPoint(remoteT, remoteNetwork);
-			remoteMax += 1.0f;
-		}
+ auto& state=Performance();
+ if (RemoteClient::IsRemoteMode()) {
+  auto& remoteCpuData=state.Cpu; auto& remoteRamData=state.Ram; auto& remoteGpuData=state.Gpu; auto& remoteNetworkData=state.Network;
+  const auto& snapshot=state.Snapshot;
+  float remoteCpu=snapshot.CpuUsage,remoteRam=snapshot.MemoryUsage,remoteGpu=snapshot.GpuUsage,remoteNetwork=snapshot.NetworkMbps;
+  float remoteT=SampleTime();
 
 		const auto& sysInfo = Globals::Get().GetRemoteSysInfo();
 		const auto version = FormatRemoteWindowsVersion(sysInfo);
@@ -447,37 +480,13 @@ void PerformanceView::RenderPerfWindow(bool compact) {
 		return;
 	}
 
-	static ScrollingBuffer cpuData, ramData, gpuData, networkData;
-	static GpuUsageSampler gpuSampler;
-	static NetworkUsageSampler networkSampler;
-	MEMORYSTATUSEX statex;
-
-	static std::string cpuName = GetCpuName();
-	static std::string gpuName = GetGpuName();
-	static std::string ramSize = GetRamSize();
-
-	static float t = 0;
-	t += ImGui::GetIO().DeltaTime;
-	if (t < 1.0f) {
-		cpuData.AddPoint(t, cpu_load);
-		ramData.AddPoint(t, ram_usage);
-		gpuData.AddPoint(t, gpu_usage);
-		networkData.AddPoint(t, network_usage);
-	}
-
-	if (t > maxval) {
-		cpu_load = PerformanceView::GetCPULoad() * 100;
-		statex.dwLength = sizeof(statex);
-		GlobalMemoryStatusEx(&statex);
-		ram_usage = static_cast<float>(statex.dwMemoryLoad);
-		gpu_usage = gpuSampler.Sample();
-		network_usage = networkSampler.SampleMbps();
-		cpuData.AddPoint(t, cpu_load);
-		ramData.AddPoint(t, ram_usage);
-		gpuData.AddPoint(t, gpu_usage);
-		networkData.AddPoint(t, network_usage);
-		maxval += 1.0f;
-	}
+	auto& cpuData=state.Cpu; auto& ramData=state.Ram; auto& gpuData=state.Gpu; auto& networkData=state.Network;
+	const auto& snapshot=state.Snapshot;
+	const std::string cpuName=snapshot.CpuName[0] ? snapshot.CpuName : "CPU";
+	const std::string gpuName=snapshot.GpuName[0] ? snapshot.GpuName : "GPU";
+	const auto ramSize=FormatRamSize(snapshot.TotalPhysicalBytes);
+	const float cpu_load=snapshot.CpuUsage,ram_usage=snapshot.MemoryUsage,gpu_usage=snapshot.GpuUsage,network_usage=snapshot.NetworkMbps;
+	const float t=SampleTime();
 
 	const float availableHeight = ImGui::GetContentRegionAvail().y;
 	const float spacingX = ImGui::GetStyle().ItemSpacing.x;

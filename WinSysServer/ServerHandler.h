@@ -7,6 +7,7 @@
 #include "..\WinSys\ServiceManager.h"
 #include "..\WinSys\ActiveConnectionTracker.h"
 #include "DriverHelper.h"
+#include <chrono>
 
 class ServerHandler {
 public:
@@ -64,6 +65,10 @@ private:
 	void HandleCiPolicy(SOCKET sock);
 	void HandleHypervisorHooks(SOCKET sock);
 
+	std::chrono::steady_clock::time_point _deadline;
+	bool _transportFailed = false;
+	bool _moduleSnapshotValid = false;
+	std::vector<KERNEL_MODULE_ENTRY> _moduleSnapshot;
 	WinSys::ProcessManager _pm;
 	WinSys::ActiveConnectionTracker _tracker;
 };

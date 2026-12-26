@@ -5,6 +5,8 @@
 
 struct Settings {
 	Settings();
+	bool ShowPet{false};
+	bool ExtraViewports{false};
 
 	enum ProcessColorIndex {
 		NewObjects,

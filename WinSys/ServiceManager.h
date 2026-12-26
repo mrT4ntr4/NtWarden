@@ -58,6 +58,7 @@ namespace WinSys {
 		friend class Service;
 	public:
 		static std::vector<std::shared_ptr<ServiceInfo>> EnumServices(ServiceEnumType enumType = ServiceEnumType::All);
+		static std::vector<std::shared_ptr<ServiceInfo>> EnumServices(ServiceEnumType enumType, bool* succeeded);
 		static std::unique_ptr<ServiceConfiguration> GetServiceConfiguration(const std::wstring& serviceName);
 		static std::wstring GetServiceDescription(const std::wstring& name);
 		static ServiceState GetServiceState(const std::wstring& name);

@@ -60,6 +60,7 @@ NTSTATUS WinSysHandleEnumWfpFilters(PIRP Irp, PIO_STACK_LOCATION stack) {
 			FWPM_FILTER0* f = filterArray[i];
 			WFP_FILTER_ENTRY* entry = &entries[entryCount];
 
+			RtlZeroMemory(entry, sizeof(*entry));
 			entry->FilterId = f->filterId;
 			entry->ActionType = f->action.type;
 			entry->Flags = f->flags;
@@ -131,6 +132,7 @@ NTSTATUS WinSysHandleEnumWfpCallouts(PIRP Irp, PIO_STACK_LOCATION stack) {
 			FWPM_CALLOUT0* c = calloutArray[i];
 			WFP_CALLOUT_ENTRY* entry = &entries[entryCount];
 
+			RtlZeroMemory(entry, sizeof(*entry));
 			entry->CalloutId = c->calloutId;
 			entry->Flags = c->flags;
 			entry->ClassifyFunction = 0;

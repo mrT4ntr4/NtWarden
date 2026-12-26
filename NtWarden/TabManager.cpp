@@ -7,6 +7,8 @@
 #include "DriverHelper.h"
 #include "RemoteClient.h"
 #include "Callbacks.h"
+#include "ViewResult.h"
+#include "ProcessInfoEx.h"
 
 #include "SecurityHelper.h"
 #include "PerformanceView.h"
@@ -53,102 +55,148 @@ void TabManager::LogDriverFailure(const char* prefix) {
 	LoggerView::AddLog(LoggerView::UserModeLog, "%s: %s", prefix, error.empty() ? "Unknown error" : error.c_str());
 }
 
-void TabManager::PumpKernelLogs() {
-	std::vector<KERNEL_LOG_ENTRY> entries;
-	unsigned long nextSequence = _nextKernelLogSequence;
-	auto now = std::chrono::steady_clock::now();
-
-	if (RemoteClient::IsConnected())
-	{
-		_nextKernelLogSequence = 0;
-		_lastKernelLogSequenceSeen = 0;
-		return;
-	}
-	if (!DriverHelper::IsDriverLoaded())
-	{
-		_nextKernelLogSequence = 0;
-		_lastKernelLogSequenceSeen = 0;
-		return;
-	}
-	if (_lastKernelLogPoll.time_since_epoch().count() != 0 &&
-		now - _lastKernelLogPoll < std::chrono::milliseconds(250))
-		return;
-
-	_lastKernelLogPoll = now;
-	if (!DriverHelper::QueryKernelLogs(_nextKernelLogSequence, entries, nextSequence))
-		return;
-
-	if (nextSequence < _nextKernelLogSequence) {
-		_nextKernelLogSequence = 0;
-		return;
-	}
-
-	for (const auto& entry : entries) {
-		if (entry.Text[0] == '\0')
-			continue;
-		if (entry.Sequence != 0 && entry.Sequence <= _lastKernelLogSequenceSeen)
-			continue;
-		LoggerView::AddLog(LoggerView::KernelModeLog, "%s", entry.Text);
-		if (entry.Sequence > _lastKernelLogSequenceSeen)
-			_lastKernelLogSequenceSeen = entry.Sequence;
-	}
-
-	_nextKernelLogSequence = nextSequence;
+namespace {
+ template<typename T> T* View(std::unique_ptr<T>& view) { if (!view) view=std::make_unique<T>(); return view.get(); }
 }
-
-
+void TabManager::SyncTarget() {
+ auto target=TargetToken::Capture();
+ if (_targetGeneration==target.Generation) return;
+ _targetGeneration=target.Generation;
+ Globals::Get().SetRemoteSysInfo({});
+ if(_procView) _procView->ResetForTargetChange();
+ if(_svcView) _svcView->ResetForTargetChange();
+ if(_modView) _modView->ResetForTargetChange();
+ if(_etwView) _etwView->ResetForTargetChange();
+ if(_netView) _netView->ResetForTargetChange();
+ if(_rootCertView) _rootCertView->ResetForTargetChange();
+ if(_registryView) _registryView->ResetForTargetChange();
+ if(_ndisView) _ndisView->ResetForTargetChange();
+ if(_symbolView) _symbolView->ResetForTargetChange();
+ if(_miniFilterView) _miniFilterView->ResetForTargetChange();
+ if(_processObjectsView) _processObjectsView->ResetForTargetChange();
+ if(_kernelMemoryView) _kernelMemoryView->ResetForTargetChange();
+ if(_objectManagerView) _objectManagerView->ResetForTargetChange();
+ if(_kernelTimersView) _kernelTimersView->ResetForTargetChange();
+ if(_kernelHooksView) _kernelHooksView->ResetForTargetChange();
+ if(_ipcView) _ipcView->ResetForTargetChange();
+ if(_gdtIdtView) _gdtIdtView->ResetForTargetChange();
+ if(_irpDispatchView) _irpDispatchView->ResetForTargetChange();
+ if(_wfpView) _wfpView->ResetForTargetChange();
+ if(_dseStatusView) _dseStatusView->ResetForTargetChange();
+ if(_ciPolicyView) _ciPolicyView->ResetForTargetChange();
+ if(_kernelIntegrityView) _kernelIntegrityView->ResetForTargetChange();
+ if(_hypervisorHookView) _hypervisorHookView->ResetForTargetChange();
+ if(_memoryView) _memoryView->ResetForTargetChange();
+ Callbacks::ResetForTargetChange(); PerformanceView::ResetForTargetChange();
+ _nextKernelLogSequence=_lastKernelLogSequenceSeen=0; _lastKernelLogPoll={}; _driver={}; InvalidateDriverStatus();
+ driver_check=!target.Remote;
+}
+void TabManager::PollDriverStatus() {
+ if (_driverFuture.valid() && _driverFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_driverFuture.get(); if(result.CanPublish() && result.Value.Revision==_driverRevision) { _driver=result.Value; _driverReady=true; } }
+  catch(const std::exception& e) { LoggerView::AddLog(LoggerView::UserModeLog,"Driver status failed: %s",e.what()); }
+ }
+ if(RemoteClient::IsRemoteMode() || _driverFuture.valid() || !_driverDeadline.Take(UiDeadline::Clock::now(),std::chrono::seconds(1))) return;
+ auto target=TargetToken::Capture(); auto revision=_driverRevision;
+ _driverFuture=std::async(std::launch::async,[target,revision] {
+  TargetResult<DriverStatus> result{target}; if(!target.IsCurrent()) return result;
+  result.Value.Revision=revision; result.Value.Installed=DriverHelper::IsDriverInstalled(); result.Value.Loaded=DriverHelper::IsDriverLoaded();
+  if(result.Value.Loaded) result.Value.Version=DriverHelper::GetVersion();
+  result.Succeeded=true; WakeUi(); return result;
+ });
+}
+void TabManager::PumpKernelLogs() {
+ if(_kernelLogFuture.valid() && _kernelLogFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_kernelLogFuture.get(); if(result.CanPublish()) {
+   if(result.Value.Next<_nextKernelLogSequence) {
+    // A restarted driver has a new sequence space. Requery from its start.
+    _nextKernelLogSequence=_lastKernelLogSequenceSeen=0;
+   }
+   else {
+    for(auto& entry:result.Value.Entries) if(entry.Text[0] && (!entry.Sequence || entry.Sequence>_lastKernelLogSequenceSeen)) {
+     LoggerView::AddLog(LoggerView::KernelModeLog,"%s",entry.Text); _lastKernelLogSequenceSeen=(std::max)(_lastKernelLogSequenceSeen,entry.Sequence);
+    }
+    _nextKernelLogSequence=result.Value.Next;
+   }
+  }} catch(const std::exception& e) { LoggerView::AddLog(LoggerView::UserModeLog,"Kernel log refresh failed: %s",e.what()); }
+ }
+ auto now=std::chrono::steady_clock::now();
+ if(!_driver.Loaded) {
+  _nextKernelLogSequence=_lastKernelLogSequenceSeen=0;
+  _lastKernelLogPoll={};
+  return;
+ }
+ if(RemoteClient::IsRemoteMode() || _kernelLogFuture.valid() || (now-_lastKernelLogPoll)<std::chrono::milliseconds(250)) return;
+ _lastKernelLogPoll=now;
+ auto target=TargetToken::Capture(); auto sequence=_nextKernelLogSequence;
+ _kernelLogFuture=std::async(std::launch::async,[target,sequence] {
+  TargetResult<KernelLogs> result{target}; if(!target.IsCurrent()) return result;
+  result.Succeeded=DriverHelper::QueryKernelLogs(sequence,result.Value.Entries,result.Value.Next); WakeUi(); return result;
+ });
+}
 TabManager::TabManager() {
-	_buildInfo = WindowsVersionDetector::Detect();
-	_procView = std::make_unique<ProcessesView>();
-	_svcView = std::make_unique<ServicesView>();
-	_modView = std::make_unique<ModulesView>();
-	_etwView = std::make_unique<ETWView>();
-	_netView = std::make_unique<NetworkView>();
-
-	_rootCertView = std::make_unique<RootCertificatesView>();
-	_registryView = std::make_unique<RegistryView>();
-	_ndisView = std::make_unique<NdisView>();
-	_symbolView = std::make_unique<SymbolView>();
-	_miniFilterView = std::make_unique<MiniFilterView>();
-	_processObjectsView = std::make_unique<ProcessObjectsView>();
-	_kernelMemoryView = std::make_unique<KernelMemoryView>();
-	_objectManagerView = std::make_unique<ObjectManagerView>();
-	_kernelTimersView = std::make_unique<KernelTimersView>();
-	_kernelHooksView = std::make_unique<KernelHooksView>();
-	_ipcView = std::make_unique<IPCView>();
-	_gdtIdtView = std::make_unique<GdtIdtView>();
-	_irpDispatchView = std::make_unique<IrpDispatchView>();
-	_wfpView = std::make_unique<WfpView>();
-
-	_processSecurityView = std::make_unique<ProcessSecurityView>();
-	_dseStatusView = std::make_unique<DseStatusView>();
-	_ciPolicyView = std::make_unique<CiPolicyView>();
-	_kernelIntegrityView = std::make_unique<KernelIntegrityView>();
-	_hypervisorHookView = std::make_unique<HypervisorHookView>();
-	_memoryView = std::make_unique<MemoryView>();
-
+ _buildInfo=WindowsVersionDetector::Detect(); _elevated=SecurityHelper::IsRunningElevated();
+ _procView=std::make_unique<ProcessesView>();
+}
+void TabManager::PollAsyncResults() {
+ auto connect=PumpTargetCompletion(_remoteConnectFuture,_remoteConnectPending,[&] { SyncTarget(); },[&](const SysInfoNet& info) {
+  Globals::Get().SetRemoteSysInfo(info); Globals::Get().SetRemoteMode(true);
+  Globals::Get().SetRemoteAddress(std::string(_remoteIP)+":"+std::to_string(_remotePort));
+  LoggerView::AddLog(LoggerView::UserModeLog,"Connected to %s:%d",_remoteIP,_remotePort);
+ },"Remote connection");
+ if(connect==TargetCompletion::Discarded) LoggerView::AddLog(LoggerView::UserModeLog,"Remote connection/system information unavailable for %s:%d",_remoteIP,_remotePort);
+ PollDriverStatus(); PumpKernelLogs();
+ if(_procView) _procView->PollAsyncResults();
+ if(_svcView) _svcView->PollAsyncResults();
+ if(_netView) _netView->PollAsyncResults();
+ if(_gdtIdtView) _gdtIdtView->PollAsyncResults();
+ if(_wfpView) _wfpView->PollAsyncResults();
+ if(_irpDispatchView) _irpDispatchView->PollAsyncResults();
+ if(_kernelHooksView) _kernelHooksView->PollAsyncResults();
+ if(_processObjectsView) _processObjectsView->PollAsyncResults();
+ if(_symbolView) _symbolView->PollAsyncResults();
+ if(_modView) _modView->PollByovdResult();
+ if(_etwView) _etwView->PollAsyncResults();
+ if(_ipcView) _ipcView->PollAsyncResults();
+ if(_ndisView) _ndisView->PollAsyncResults();
+ if(_rootCertView) _rootCertView->PollAsyncResults();
+ if(_kernelMemoryView) _kernelMemoryView->PollAsyncResults();
+ if(_kernelTimersView) _kernelTimersView->PollAsyncResults();
+ if(_objectManagerView) _objectManagerView->PollAsyncResults();
+ if(_miniFilterView) _miniFilterView->PollAsyncResults();
+ if(_registryView) _registryView->PollAsyncResults();
+ Callbacks::PollAsyncResults();
+ if(_ciPolicyView) _ciPolicyView->PollAsyncResults();
+ if(_dseStatusView) _dseStatusView->PollAsyncResults();
+ if(_kernelIntegrityView) _kernelIntegrityView->PollAsyncResults();
+ if(_hypervisorHookView) _hypervisorHookView->PollAsyncResults();
+ PerformanceView::PollAsyncResults(); LoggerView::PollPending();
+}
+void TabManager::Shutdown() {
+ // Destruction waits only here, while Globals/UI/D3D are still alive.
+ _procView.reset(); _svcView.reset(); _modView.reset(); _etwView.reset(); _netView.reset(); _rootCertView.reset(); _registryView.reset(); _ndisView.reset(); _symbolView.reset(); _miniFilterView.reset(); _processObjectsView.reset(); _kernelMemoryView.reset(); _objectManagerView.reset(); _kernelTimersView.reset(); _kernelHooksView.reset(); _ipcView.reset(); _gdtIdtView.reset(); _irpDispatchView.reset(); _wfpView.reset(); _dseStatusView.reset(); _ciPolicyView.reset(); _kernelIntegrityView.reset(); _hypervisorHookView.reset(); _memoryView.reset(); _processSecurityView.reset();
+ if(_remoteConnectFuture.valid()) _remoteConnectFuture.wait();
+ if(_kernelLogFuture.valid()) _kernelLogFuture.wait();
+ if(_driverFuture.valid()) _driverFuture.wait();
+ Callbacks::Shutdown(); PerformanceView::Shutdown(); ProcessInfoEx::ShutdownWorkersAndIcons(); LoggerView::Shutdown();
 }
 
 bool TabManager::IsPerformanceOverlayEnabled() const {
 	return _performanceOverlayEnabled;
 }
+bool TabManager::IsPerformanceOverlayVisible() const {
+	if(!_performanceOverlayEnabled) return false;
+	auto* window=ImGui::FindWindowByName("Performance Overlay");
+	// Allow the first frame to create the dedicated viewport before visibility
+	// can be queried. Thereafter, hidden/minimized native overlays do not submit.
+	if(!window || !window->Viewport || window->Viewport==ImGui::GetMainViewport()) return true;
+	auto* viewport=window->Viewport;
+	auto hwnd=static_cast<HWND>(viewport->PlatformHandleRaw ? viewport->PlatformHandleRaw : viewport->PlatformHandle);
+	return !hwnd || (::IsWindowVisible(hwnd) && !::IsIconic(hwnd));
+}
 
 void TabManager::BuildTabs() {
-	if (_remoteConnectPending && _remoteConnectFuture.valid() &&
-		_remoteConnectFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-		bool success = _remoteConnectFuture.get();
-		_remoteConnectPending = false;
-		if (success) {
-			Globals::Get().SetRemoteMode(true);
-			Globals::Get().SetRemoteAddress(std::string(_remoteIP) + ":" + std::to_string(_remotePort));
-			LoggerView::AddLog(LoggerView::UserModeLog, "Connected to %s:%d", _remoteIP, _remotePort);
-		}
-		else {
-			LoggerView::AddLog(LoggerView::UserModeLog, "Failed to connect to %s:%d", _remoteIP, _remotePort);
-		}
-	}
-
-	PumpKernelLogs();
+	PollAsyncResults();
 
 	static bool opt_fullscreen = true;
 	static bool opt_padding = false;
@@ -215,6 +263,7 @@ void TabManager::BuildTabs() {
 		}
 	}
 
+	if (::IsWindowVisible(Globals::Get().GetMainHwnd()) && !::IsIconic(Globals::Get().GetMainHwnd())) {
 	BuildMainMenu();
 	//Enable following code to make Processes window TOPMOST
 	//ImGuiWindowClass topmost;
@@ -232,6 +281,7 @@ void TabManager::BuildTabs() {
 	}
 	ImGui::End();
 
+	}
 	if (_performanceOverlayEnabled) {
 		BuildPerformanceOverlay();
 	}
@@ -289,6 +339,7 @@ void TabManager::BuildPerformanceOverlay() {
 		}
 	}
 	ImGui::End();
+	if (!_performanceOverlayEnabled && !::IsWindowVisible(Globals::Get().GetMainHwnd())) ::ShowWindow(Globals::Get().GetMainHwnd(),SW_RESTORE);
 }
 
 void TabManager::BuildMainModeWindow() {
@@ -313,7 +364,7 @@ void TabManager::BuildMainModeWindow() {
 
 	void TabManager::BuildUserModeContent() {
 	std::string version;
-	if (RemoteClient::IsConnected()) {
+	if (RemoteClient::IsRemoteMode()) {
 		auto sysInfo = Globals::Get().GetRemoteSysInfo();
 		version = FormatRemoteWindowsVersion(sysInfo);
 	}
@@ -327,7 +378,7 @@ void TabManager::BuildMainModeWindow() {
 	}
 	ImGui::SameLine();
 	ImGui::AlignTextToFramePadding();
-	if (RemoteClient::IsConnected()) {
+	if (RemoteClient::IsRemoteMode()) {
 		ImGui::TextColored(ImVec4(0.0f, 1.0f, 0.5f, 1.0f), "Remote: %s", RemoteClient::GetConnectedAddress());
 		ImGui::SameLine();
 		ImGui::AlignTextToFramePadding();
@@ -341,22 +392,22 @@ void TabManager::BuildMainModeWindow() {
 	ImGui::TextDisabled("|");
 	ImGui::SameLine();
 	ImGui::AlignTextToFramePadding();
-	if (RemoteClient::IsConnected())
+	if (RemoteClient::IsRemoteMode())
 		ImGui::Text("KWinSys: Remote session");
 	else
-		ImGui::Text("KWinSys: %s", DriverHelper::IsDriverLoaded() ? "Loaded" : "Not loaded");
+		ImGui::Text("KWinSys: %s", _driver.Loaded ? "Loaded" : "Not loaded");
 	ImGui::SameLine();
 	ImGui::TextDisabled("|");
 	ImGui::Separator();
 	if (ImGui::BeginTabBar("UserModeTabBar")) {
 		if (ImGui::BeginTabItem("Processes")) {
 			_activeUserTab = "Processes";
-			_procView->BuildWindow();
+			View(_procView)->BuildWindow();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("Services")) {
 			_activeUserTab = "Services";
-			_svcView->BuildWindow();
+			View(_svcView)->BuildWindow();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("Network")) {
@@ -364,17 +415,17 @@ void TabManager::BuildMainModeWindow() {
 				if (ImGui::BeginTabBar("NetworkTab")) {
 					if (ImGui::BeginTabItem("Connections")) {
 						_activeUserNetworkTab = "Connections";
-						_netView->BuildWindow();
+						View(_netView)->BuildWindow();
 						ImGui::EndTabItem();
 					}
 if (ImGui::BeginTabItem("Root Certificates")) {
 						_activeUserNetworkTab = "Root Certificates";
-						_rootCertView->BuildWindow();
+						View(_rootCertView)->BuildWindow();
 						ImGui::EndTabItem();
 					}
 					if (ImGui::BeginTabItem("NDIS")) {
 						_activeUserNetworkTab = "NDIS";
-						_ndisView->BuildWindow();
+						View(_ndisView)->BuildWindow();
 						ImGui::EndTabItem();
 					}
 				ImGui::EndTabBar();
@@ -383,27 +434,27 @@ if (ImGui::BeginTabItem("Root Certificates")) {
 		}
 		if (ImGui::BeginTabItem("ETW")) {
 			_activeUserTab = "ETW";
-			_etwView->BuildWindow();
+			View(_etwView)->BuildWindow();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("IPC")) {
 			_activeUserTab = "IPC";
-			_ipcView->BuildWindow();
+			View(_ipcView)->BuildWindow();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("Object Manager")) {
 			_activeUserTab = "Object Manager";
-			_objectManagerView->BuildWindow();
+			View(_objectManagerView)->BuildWindow();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("Registry")) {
 			_activeUserTab = "Registry";
-			_registryView->BuildWindow();
+			View(_registryView)->BuildWindow();
 			ImGui::EndTabItem();
 		}
 if (ImGui::BeginTabItem("Symbols")) {
 			_activeUserTab = "Symbols";
-			_symbolView->BuildWindow(SymbolScope::User);
+			View(_symbolView)->BuildWindow(SymbolScope::User);
 			ImGui::EndTabItem();
 		}
 		ImGui::EndTabBar();
@@ -411,8 +462,8 @@ if (ImGui::BeginTabItem("Symbols")) {
 }
 
 void TabManager::BuildKernelModeContent() {
-	if (driver_check) {
-		if (DriverHelper::IsDriverInstalled()) {
+	if (driver_check && _driverReady && !RemoteClient::IsRemoteMode()) {
+		if (_driver.Installed) {
 			if (DriverHelper::LoadDriver()) {
 				if (DriverHelper::VerifyLoadedDriverVersion())
 					LoggerView::AddLog(LoggerView::UserModeLog, "Kernel driver loaded and version verified");
@@ -420,7 +471,7 @@ void TabManager::BuildKernelModeContent() {
 					LogDriverFailure("Kernel driver loaded, but verification failed");
 			}
 		}
-		else if (SecurityHelper::IsRunningElevated()) {
+		else if (_elevated) {
 			LoggerView::AddLog(LoggerView::UserModeLog, "Driver not installed. Attempting automatic install...");
 			if (DriverHelper::InstallDriver()) {
 				LoggerView::AddLog(LoggerView::UserModeLog, "Driver installed successfully");
@@ -439,16 +490,17 @@ void TabManager::BuildKernelModeContent() {
 			}
 		}
 		driver_check = false;
+		InvalidateDriverStatus();
 	}
 
-	const bool elevated = SecurityHelper::IsRunningElevated();
-	const bool driverInstalled = DriverHelper::IsDriverInstalled();
-	const bool driverLoaded = DriverHelper::IsDriverLoaded();
-	const auto driverVersion = driverLoaded ? DriverHelper::GetVersion() : 0;
+	const bool elevated = _elevated;
+	const bool driverInstalled = _driver.Installed;
+	const bool driverLoaded = _driver.Loaded;
+	const auto driverVersion = _driver.Version;
 	const auto expectedDriverVersion = DriverHelper::GetCurrentVersion();
 	const bool driverVersionMismatch = driverLoaded && driverVersion != 0 && driverVersion != expectedDriverVersion;
 	const bool driverVersionUnknown = driverLoaded && driverVersion == 0;
-	const bool remoteConnected = RemoteClient::IsConnected();
+	const bool remoteConnected = RemoteClient::IsRemoteMode();
 	const char* driverStatus = driverLoaded ? "Running" : (driverInstalled ? "Installed" : "Not installed");
 	auto driverVersionText = FormatProtocolVersion(driverVersion);
 	auto expectedDriverVersionText = FormatProtocolVersion(expectedDriverVersion);
@@ -456,14 +508,14 @@ void TabManager::BuildKernelModeContent() {
 		RefreshCurrentTab();
 	ImGui::SameLine();
 	ImGui::AlignTextToFramePadding();
-	if (RemoteClient::IsConnected()) {
+	if (RemoteClient::IsRemoteMode()) {
 		ImGui::TextColored(ImVec4(0.0f, 1.0f, 0.5f, 1.0f), "Remote: %s", RemoteClient::GetConnectedAddress());
 	}
 	else {
 		ImGui::Text("Driver status: %s", driverStatus);
 	}
 	std::string version;
-	if (RemoteClient::IsConnected()) {
+	if (RemoteClient::IsRemoteMode()) {
 		auto sysInfo = Globals::Get().GetRemoteSysInfo();
 		version = FormatRemoteWindowsVersion(sysInfo);
 	}
@@ -541,7 +593,7 @@ void TabManager::BuildKernelModeContent() {
 		if (ImGui::BeginTabItem("Process Objects")) {
 			_activeKernelTab = "Process Objects";
 			if (kernelAvailable)
-				_processObjectsView->BuildWindow();
+				View(_processObjectsView)->BuildWindow();
 			else
 				ImGui::TextUnformatted("Process object inspection requires a verified driver.");
 			ImGui::EndTabItem();
@@ -549,7 +601,7 @@ void TabManager::BuildKernelModeContent() {
 		if (ImGui::BeginTabItem("Modules")) {
 			_activeKernelTab = "Modules";
 			if (kernelAvailable)
-				_modView->BuildWindow();
+				View(_modView)->BuildWindow();
 			else
 				ImGui::TextUnformatted("Kernel modules require a verified driver.");
 			ImGui::EndTabItem();
@@ -557,10 +609,12 @@ void TabManager::BuildKernelModeContent() {
 		if (ImGui::BeginTabItem("Callbacks")) {
 			_activeKernelTab = "Callbacks";
 			if (kernelAvailable) {
+				ImGui::BeginChild("##KernelCallbacksContent");
 				Callbacks::RenderCallbackTables();
 				ImGui::Spacing();
 				ImGui::Separator();
 				Callbacks::RenderIntegrityTable();
+				ImGui::EndChild();
 			}
 			else
 				ImGui::TextUnformatted("Kernel callbacks require a verified driver.");
@@ -569,43 +623,43 @@ void TabManager::BuildKernelModeContent() {
 		if (ImGui::BeginTabItem("SSDT")) {
 			_activeKernelTab = "SSDT";
 			if (kernelAvailable)
-				_kernelHooksView->BuildWindow();
+				View(_kernelHooksView)->BuildWindow();
 			else
 				ImGui::TextUnformatted("SSDT inspection requires a verified driver.");
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("Symbols")) {
 			_activeKernelTab = "Symbols";
-			_symbolView->BuildWindow(SymbolScope::Kernel);
+			View(_symbolView)->BuildWindow(SymbolScope::Kernel);
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("Kernel Pool")) {
 			_activeKernelTab = "Kernel Pool";
-			_kernelMemoryView->BuildWindow();
+			View(_kernelMemoryView)->BuildWindow();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("Memory R/W")) {
 			_activeKernelTab = "Memory R/W";
 			if (kernelAvailable)
-				_memoryView->BuildWindow();
+				View(_memoryView)->BuildWindow();
 			else
 				ImGui::TextUnformatted("Memory inspection requires a verified driver.");
 			ImGui::EndTabItem();
 		}
 if (ImGui::BeginTabItem("Timers")) {
 			_activeKernelTab = "Timers";
-			_kernelTimersView->BuildWindow();
+			View(_kernelTimersView)->BuildWindow();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("Filter")) {
 			_activeKernelTab = "Filter";
-			_miniFilterView->BuildWindow();
+			View(_miniFilterView)->BuildWindow();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("Descriptor Tables")) {
 			_activeKernelTab = "Descriptor Tables";
 			if (kernelAvailable)
-				_gdtIdtView->BuildWindow();
+				View(_gdtIdtView)->BuildWindow();
 			else
 				ImGui::TextUnformatted("Descriptor table inspection requires a verified driver.");
 			ImGui::EndTabItem();
@@ -613,7 +667,7 @@ if (ImGui::BeginTabItem("Timers")) {
 if (ImGui::BeginTabItem("IRP Dispatch")) {
 			_activeKernelTab = "IRP Dispatch";
 			if (kernelAvailable)
-				_irpDispatchView->BuildWindow();
+				View(_irpDispatchView)->BuildWindow();
 			else
 				ImGui::TextUnformatted("IRP dispatch inspection requires a verified driver.");
 			ImGui::EndTabItem();
@@ -622,29 +676,29 @@ if (ImGui::BeginTabItem("IRP Dispatch")) {
 		if (ImGui::BeginTabItem("WFP")) {
 			_activeKernelTab = "WFP";
 			if (kernelAvailable)
-				_wfpView->BuildWindow();
+				View(_wfpView)->BuildWindow();
 			else
 				ImGui::TextUnformatted("WFP inspection requires a verified driver.");
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("DSE Status")) {
 			_activeKernelTab = "DSE Status";
-			_dseStatusView->BuildDsePanel();
+			View(_dseStatusView)->BuildDsePanel();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("CI Policy")) {
 			_activeKernelTab = "CI Policy";
-			_ciPolicyView->BuildCiPolicyPanel();
+			View(_ciPolicyView)->BuildCiPolicyPanel();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("Kernel Integrity")) {
 			_activeKernelTab = "Kernel Integrity";
-			_kernelIntegrityView->BuildKernelIntegrityTable();
+			View(_kernelIntegrityView)->BuildKernelIntegrityTable();
 			ImGui::EndTabItem();
 		}
 		if (ImGui::BeginTabItem("Hypervisor Hooks")) {
 			_activeKernelTab = "Hypervisor Hooks";
-			_hypervisorHookView->BuildHypervisorHookTable();
+			View(_hypervisorHookView)->BuildHypervisorHookTable();
 			ImGui::EndTabItem();
 		}
 		ImGui::EndTabBar();
@@ -654,69 +708,71 @@ if (ImGui::BeginTabItem("IRP Dispatch")) {
 void TabManager::RefreshCurrentTab() {
 	if (_showingKernelMode) {
 		if (_activeKernelTab == "Process Objects")
-			_processObjectsView->RefreshProcesses();
+			View(_processObjectsView)->RefreshProcesses();
 		else if (_activeKernelTab == "Modules")
-			_modView->RefreshNow();
+			View(_modView)->RefreshNow();
 		else if (_activeKernelTab == "Callbacks") {
 			Callbacks::Refresh();
-			Callbacks::ScanIntegrity();
 		}
 		else if (_activeKernelTab == "SSDT")
-			_kernelHooksView->RefreshNow();
+			View(_kernelHooksView)->RefreshNow();
 		else if (_activeKernelTab == "Symbols")
-			_symbolView->RefreshNow(SymbolScope::Kernel);
+			View(_symbolView)->RefreshNow(SymbolScope::Kernel);
 		else if (_activeKernelTab == "Kernel Pool")
-			_kernelMemoryView->Refresh();
+			View(_kernelMemoryView)->Refresh();
 		else if (_activeKernelTab == "Memory R/W")
-			_memoryView->RefreshNow();
+			View(_memoryView)->RefreshNow();
 else if (_activeKernelTab == "Timers")
-			_kernelTimersView->Refresh();
+			View(_kernelTimersView)->Refresh();
 		else if (_activeKernelTab == "Filter")
-			_miniFilterView->Refresh();
+			View(_miniFilterView)->Refresh();
 		else if (_activeKernelTab == "Descriptor Tables")
-			_gdtIdtView->RefreshNow();
+			View(_gdtIdtView)->RefreshNow();
 else if (_activeKernelTab == "IRP Dispatch")
-			_irpDispatchView->RefreshNow();
+			View(_irpDispatchView)->RefreshNow();
 
 		else if (_activeKernelTab == "WFP")
-			_wfpView->RefreshNow();
+			View(_wfpView)->RefreshNow();
 		else if (_activeKernelTab == "DSE Status")
-			_dseStatusView->ScanDseStatus();
+			View(_dseStatusView)->ScanDseStatus();
 		else if (_activeKernelTab == "CI Policy")
-			_ciPolicyView->ScanCiPolicy();
+			View(_ciPolicyView)->ScanCiPolicy();
 		else if (_activeKernelTab == "Kernel Integrity")
-			_kernelIntegrityView->RefreshNow();
+			View(_kernelIntegrityView)->RefreshNow();
 		else if (_activeKernelTab == "Hypervisor Hooks")
-			_hypervisorHookView->ScanHypervisorHooks();
+			View(_hypervisorHookView)->ScanHypervisorHooks();
 	}
 	else {
 		if (_activeUserTab == "Processes")
-			_procView->RefreshNow();
+			View(_procView)->RefreshNow(true);
 		else if (_activeUserTab == "Services")
-			_svcView->RefreshNow();
+			View(_svcView)->RefreshNow();
 		else if (_activeUserTab == "Network") {
 			if (_activeUserNetworkTab == "Connections")
-				_netView->RefreshNow();
+				View(_netView)->RefreshNow();
 			else if (_activeUserNetworkTab == "Root Certificates")
-				_rootCertView->RefreshNow();
+				View(_rootCertView)->RefreshNow();
 			else if (_activeUserNetworkTab == "NDIS")
-				_ndisView->RefreshNow();
+				View(_ndisView)->RefreshNow();
 		}
 		else if (_activeUserTab == "ETW")
-			_etwView->RefreshNow();
+			View(_etwView)->RefreshNow();
 		else if (_activeUserTab == "IPC")
-			_ipcView->RefreshNow();
+			View(_ipcView)->RefreshNow();
 		else if (_activeUserTab == "Object Manager")
-			_objectManagerView->Refresh();
+			View(_objectManagerView)->Refresh();
 		else if (_activeUserTab == "Registry")
-			_registryView->Refresh();
+			View(_registryView)->Refresh();
 		else if (_activeUserTab == "Symbols")
-			_symbolView->RefreshNow(SymbolScope::User);
+			View(_symbolView)->RefreshNow(SymbolScope::User);
 	}
 }
 
 void TabManager::BuildOptionsMenu() {
 	if (BeginMenu("Options")) {
+		auto& settings=Globals::Get().GetSettings();
+		ImGui::Checkbox("Show pet",&settings.ShowPet);
+		ImGui::Checkbox("Extra native viewports",&settings.ExtraViewports);
 		if (MenuItem("Always On Top", nullptr, &_alwaysOnTop)) {
 			::SetWindowPos(Globals::Get().GetMainHwnd(), !_alwaysOnTop ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE);
 		}
@@ -764,14 +820,16 @@ void TabManager::BuildOptionsMenu() {
 }
 
 void TabManager::BuildDriverMenu() {
-	const bool elevated = SecurityHelper::IsRunningElevated();
-	const bool installed = DriverHelper::IsDriverInstalled();
-	const bool loaded = DriverHelper::IsDriverLoaded();
-	const auto driverVersion = loaded ? DriverHelper::GetVersion() : 0;
+	const bool elevated = _elevated;
+	const bool installed = _driver.Installed;
+	const bool loaded = _driver.Loaded;
+	const auto driverVersion = _driver.Version;
 	const auto expectedDriverVersion = DriverHelper::GetCurrentVersion();
 
 	if (BeginMenu("Driver")) {
+		ImGui::BeginDisabled(RemoteClient::IsRemoteMode());
 		if (MenuItem(installed ? "Reinstall Driver" : "Install Driver")) {
+			InvalidateDriverStatus();
 			if (!elevated)
 				LoggerView::AddLog(LoggerView::UserModeLog, "Driver install requires elevation");
 			else if (DriverHelper::InstallDriver()) {
@@ -786,6 +844,7 @@ void TabManager::BuildDriverMenu() {
 		}
 
 		if (MenuItem(loaded ? "Stop Driver" : "Load Driver")) {
+			InvalidateDriverStatus();
 			if (!installed)
 				LoggerView::AddLog(LoggerView::UserModeLog, "Install the driver before trying to load it");
 			else if (DriverHelper::LoadDriver(!loaded)) {
@@ -804,6 +863,7 @@ void TabManager::BuildDriverMenu() {
 		}
 
 		if (MenuItem("Update Driver")) {
+			InvalidateDriverStatus();
 			if (!elevated)
 				LoggerView::AddLog(LoggerView::UserModeLog, "Driver update requires elevation");
 			else if (DriverHelper::UpdateDriver())
@@ -813,6 +873,7 @@ void TabManager::BuildDriverMenu() {
 		}
 
 		if (MenuItem("Remove Driver")) {
+			InvalidateDriverStatus();
 			if (!elevated)
 				LoggerView::AddLog(LoggerView::UserModeLog, "Driver removal requires elevation");
 			else if (DriverHelper::RemoveDriver())
@@ -822,6 +883,7 @@ void TabManager::BuildDriverMenu() {
 		}
 
 		ImGui::Separator();
+		ImGui::EndDisabled();
 		ImGui::TextDisabled("Status: %s", loaded ? "Running" : (installed ? "Installed" : "Not installed"));
 		if (loaded) {
 			if (driverVersion == 0)
@@ -836,7 +898,7 @@ void TabManager::BuildDriverMenu() {
 
 void TabManager::BuildFileMenu() {
 	if (BeginMenu("File")) {
-		if (!SecurityHelper::IsRunningElevated()) {
+		if (!_elevated) {
 			// Lazily create the shield icon texture once
 			static ID3D11ShaderResourceView* s_shieldTexture = nullptr;
 			static bool s_shieldAttempted = false;
@@ -950,6 +1012,7 @@ void TabManager::BuildMainMenu() {
 		BuildFileMenu();
 		BuildDriverMenu();
 		BuildRemoteMenu();
+		SyncTarget();
 		BuildOptionsMenu();
 		BuildWindowMenu();
 		BuildHelpMenu();
@@ -983,17 +1046,20 @@ void TabManager::BuildRemoteMenu() {
 			ImGui::MenuItem(std::format("Connecting{}", dots[numDots]).c_str());
 			ImGui::EndDisabled();
 		}
-		else if (!connected) {
+		else if (!RemoteClient::IsRemoteMode()) {
 			if (ImGui::MenuItem("Connect")) {
 				LoggerView::AddLog(LoggerView::UserModeLog, "Connecting to %s:%d...", _remoteIP, _remotePort);
 				_remoteConnectPending = true;
 				std::string ip = _remoteIP;
 				uint16_t port = (uint16_t)_remotePort;
 				_remoteConnectFuture = std::async(std::launch::async, [ip, port]() {
-					auto result = RemoteClient::Connect(ip.c_str(), port);
-					if (result)
-						Globals::Get().SetRemoteSysInfo(RemoteClient::GetSystemInfo());
-					return result;
+					TargetResult<SysInfoNet> result;
+					if(!RemoteClient::Connect(ip.c_str(),port)) { WakeUi(); return result; }
+					result.Target=TargetToken::Capture();
+					if(result.Target.IsCurrent()) {
+						result.Value=RemoteClient::GetSystemInfo(); result.Succeeded=RemoteClient::LastRequestSucceeded();
+					}
+					WakeUi(); return result;
 				});
 			}
 		}

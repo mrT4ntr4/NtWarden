@@ -129,6 +129,7 @@
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
+      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
       <WarningLevel>Level3</WarningLevel>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
@@ -144,7 +145,7 @@
       <SubSystem>Windows</SubSystem>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <GenerateDebugInformation>false</GenerateDebugInformation>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>capstone.lib;ws2_32.lib;winhttp.lib;d3d11.lib;d3dcompiler.lib;dxgi.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;diaguids.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>$(VSInstallDir)DIA SDK\lib\amd64;$(VcpkgInstalledX64)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
@@ -291,6 +292,15 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <TargetPath>res\%(Filename)%(Extension)</TargetPath>
     </None>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="CompletedCache.h" />
+    <ClInclude Include="LogBuffer.h" />
+    <ClInclude Include="ProcessSnapshot.h" />
+    <ClInclude Include="RenderPolicy.h" />
+    <ClInclude Include="RotatingLogFile.h" />
+    <ClInclude Include="UiWork.h" />
+    <ClInclude Include="ViewResult.h" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\WinSys\WinSys.vcxproj">

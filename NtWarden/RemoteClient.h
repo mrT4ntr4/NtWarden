@@ -11,7 +11,13 @@ struct RemoteClient abstract final {
 	static bool Connect(const char* ip, uint16_t port = WINSYS_DEFAULT_PORT);
 	static void Disconnect();
 	static bool IsConnected();
+	// Remote intent remains latched after transport failure until Disconnect().
+	static bool IsRemoteMode();
+	static uint64_t GetSessionGeneration();
+	// Outcome of the calling thread's last data request, including empty success.
+	static bool LastRequestSucceeded();
 	static bool Ping();
+	// Thread-local copy, valid until this thread calls GetConnectedAddress again.
 	static const char* GetConnectedAddress();
 	static SysInfoNet GetSystemInfo();
 
@@ -43,7 +49,7 @@ struct RemoteClient abstract final {
 	static std::vector<KernelIntegrityNet> GetKernelIntegrity();
 	static std::vector<ByovdEntryNet> GetByovdScan();
 	static bool MemoryRead(const MEMORY_READ_REQUEST& request, MEMORY_READ_RESULT& result);
-	static bool MemoryWrite(const MEMORY_WRITE_REQUEST& request, MEMORY_WRITE_RESULT& result);
+	static bool MemoryWrite(const MEMORY_WRITE_REQUEST& request, MEMORY_WRITE_RESULT& result, uint64_t expectedGeneration = 0);
 	static bool GetCiPolicy(uint32_t& ciOptions);
 	static std::vector<HypervisorHookEntryNet> GetHypervisorHooks();
 
@@ -60,25 +66,11 @@ struct RemoteClient abstract final {
 	static std::vector<KERNEL_PROCESS_ENTRY> GetProcessObjects();
 	static DriverHelper::CrossCheckResult CrossCheckProcesses();
 	static uint16_t GetDriverVersion();
-	static bool SendEprocessOffsets(const EPROCESS_OFFSETS& offsets);
+	static bool SendEprocessOffsets(const EPROCESS_OFFSETS& offsets, uint64_t expectedGeneration = 0);
+	// Create, all pages, and release share one session lock and deadline.
+	static std::vector<KERNEL_MODULE_ENTRY> GetModuleSnapshot();
 	static bool CreateModuleSnapshot(unsigned long& count);
 	static bool QueryModulePage(unsigned long startIndex, unsigned long count, KERNEL_MODULE_ENTRY* entries, unsigned long& returnedCount);
 	static bool ReleaseModuleSnapshot();
 
-private:
-	static bool SendRequest(uint32_t msgType, const void* data = nullptr, uint32_t dataSize = 0);
-	static bool RecvResponse(WinSysMessageHeader& header, std::vector<uint8_t>& payload);
-	static bool RecvAll(void* buf, int len);
-	static bool SendAll(const void* buf, int len);
-	static bool PingInternal(); // lock-free version for internal use
-
-	static SOCKET _socket;
-	static std::mutex _mutex;
-	static char _address[128];
-	static bool _connected;
-
-	// Static buffers for kernel data (mirrors DriverHelper pattern)
-	static MODULE_INFO _callbacks[200];
-	static ULONG_PTR _ssdt[500];
-	static MODULE_INFO _modules[200];
 };

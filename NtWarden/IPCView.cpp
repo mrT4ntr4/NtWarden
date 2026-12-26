@@ -2,6 +2,8 @@
 #include "imgui.h"
 #include "IPCView.h"
 #include "RemoteClient.h"
+#include "TargetToken.h"
+#include "RenderPolicy.h"
 #include "LoggerView.h"
 
 #include <algorithm>
@@ -35,7 +37,6 @@ namespace {
 }
 
 IPCView::IPCView() : ViewBase(0) {
-	Refresh();
 }
 
 void IPCView::RefreshNow() {
@@ -44,6 +45,11 @@ void IPCView::RefreshNow() {
 }
 
 void IPCView::BuildWindow() {
+	if(_refreshFuture.valid()) ImGui::TextDisabled("Refreshing...");
+	else if(_refreshFailed) ImGui::TextDisabled("Refresh failed; cached data retained. Use Refresh to retry.");
+	else ImGui::TextUnformatted(" ");
+	PollAsyncResults();
+	if (!_started) { _started=true; Refresh(); }
 	BuildToolBar();
 	if (BeginTabBar("IpcTabBar")) {
 		if (BeginTabItem("RPC Endpoints")) {
@@ -62,12 +68,32 @@ void IPCView::BuildToolBar() {
 	DrawFilterToolbar();
 }
 
-void IPCView::Refresh() {
-	_rpcEndpoints.clear();
-	_namedPipes.clear();
+void IPCView::Refresh() { _refreshRequested=true; PollAsyncResults(); }
+void IPCView::PollAsyncResults() {
+ if(_refreshFuture.valid() && _refreshFuture.wait_for(std::chrono::milliseconds(0))==std::future_status::ready) {
+  try { auto result=_refreshFuture.get(); if(result.CanPublish()) { _rpcEndpoints=std::move(result.Value._rpcEndpoints); _namedPipes=std::move(result.Value._namedPipes); _refreshFailed=false; MarkUpdated(); } else if(result.Target.IsCurrent()) _refreshFailed=true; }
+  catch(const std::exception& error) { _refreshFailed=true; LoggerView::AddLog(LoggerView::UserModeLog,"IPCView refresh failed: %s",error.what()); }
+ }
+ if(_refreshFuture.valid() || !_refreshRequested) return;
+ _refreshRequested=false; auto target=TargetToken::Capture();
+ _refreshFuture=std::async(std::launch::async,[target] { auto result=Collect(target); WakeUi(); return result; }); MarkUpdated();
+}
 
-	if (RemoteClient::IsConnected()) {
+TargetResult<IPCView::Snapshot> IPCView::Collect(TargetToken target) {
+	TargetResult<Snapshot> result{target};
+	if (!target.IsCurrent()) return result;
+	auto& _rpcEndpoints=result.Value._rpcEndpoints;
+	auto& _namedPipes=result.Value._namedPipes;
+
+	if (target.Remote) {
 		auto remoteRpc = RemoteClient::GetRpcEndpoints();
+		const bool firstOk = RemoteClient::LastRequestSucceeded();
+		if (!firstOk || !target.IsCurrent()) return result;
+		auto remotePipes = RemoteClient::GetNamedPipes();
+		const bool secondOk = RemoteClient::LastRequestSucceeded();
+		if (!secondOk || !target.IsCurrent()) return result;
+		_rpcEndpoints.clear();
+		_namedPipes.clear();
 		for (const auto& r : remoteRpc) {
 			RpcEndpointInfo item;
 			int chars;
@@ -85,7 +111,7 @@ void IPCView::Refresh() {
 			_rpcEndpoints.push_back(std::move(item));
 		}
 
-		auto remotePipes = RemoteClient::GetNamedPipes();
+
 		for (const auto& p : remotePipes) {
 			NamedPipeInfo item;
 			int chars = ::MultiByteToWideChar(CP_UTF8, 0, p.Name, -1, nullptr, 0);
@@ -95,6 +121,8 @@ void IPCView::Refresh() {
 		}
 	}
 	else {
+		_rpcEndpoints.clear();
+		_namedPipes.clear();
 		RPC_EP_INQ_HANDLE inquiry = nullptr;
 		auto status = ::RpcMgmtEpEltInqBegin(
 			nullptr,
@@ -104,6 +132,7 @@ void IPCView::Refresh() {
 			nullptr,
 			&inquiry);
 
+		if(status!=RPC_S_OK) return result;
 		if (status == RPC_S_OK) {
 			for (;;) {
 				RPC_IF_ID ifId{};
@@ -138,6 +167,7 @@ void IPCView::Refresh() {
 					::RpcBindingFree(&binding);
 			}
 			::RpcMgmtEpEltInqDone(&inquiry);
+			if(status!=RPC_X_NO_MORE_ENTRIES) return result;
 		}
 
 		WIN32_FIND_DATAW data{};
@@ -150,8 +180,9 @@ void IPCView::Refresh() {
 					_namedPipes.push_back(std::move(item));
 				}
 			} while (::FindNextFileW(find, &data));
-			::FindClose(find);
-		}
+			auto error=::GetLastError(); ::FindClose(find);
+			if(error!=ERROR_NO_MORE_FILES) return result;
+		} else if(::GetLastError()!=ERROR_FILE_NOT_FOUND) return result;
 	}
 
 	std::sort(_rpcEndpoints.begin(), _rpcEndpoints.end(), [](const auto& left, const auto& right) {
@@ -165,6 +196,8 @@ void IPCView::Refresh() {
 	});
 
 	LoggerView::AddLog(LoggerView::UserModeLog, "Enumerated %zu RPC endpoints and %zu named pipes", _rpcEndpoints.size(), _namedPipes.size());
+
+	result.Succeeded=true; return result;
 }
 
 void IPCView::BuildRpcTable() {
@@ -173,15 +206,25 @@ void IPCView::BuildRpcTable() {
 
 	auto filter = GetFilterTextLower();
 	if (BeginTable("ipcRpcTable", 4, ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
-		ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
+		ImGuiTableFlags_ScrollX | ImGuiTableFlags_AdaptiveWidths | ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
 		ImGuiTableFlags_Hideable | ImGuiTableFlags_NoSavedSettings)) {
 		TableSetupScrollFreeze(1, 1);
-		TableSetupColumn("Interface");
-		TableSetupColumn("Version", ImGuiTableColumnFlags_WidthFixed, 90.0f);
+		TableSetupColumn("Interface", ImGuiTableColumnFlags_WidthFixed, CalcTextSize("{00000000-0000-0000-0000-000000000000}").x);
+		TableSetupColumn("Version");
 		TableSetupColumn("Binding");
 		TableSetupColumn("Annotation");
 		TableHeadersRow();
 
+		const auto drawCell = [](const std::wstring& value) {
+			const float available = GetContentRegionAvail().x;
+			Text("%ws", value.c_str());
+			if (GetItemRectSize().x > available && IsItemHovered(ImGuiHoveredFlags_DelayShort) && BeginTooltip()) {
+				PushTextWrapPos(GetFontSize() * 45.0f);
+				Text("%ws", value.c_str());
+				PopTextWrapPos();
+				EndTooltip();
+			}
+		};
 		for (const auto& item : _rpcEndpoints) {
 			CStringW version;
 			version.Format(L"%u.%u", item.MajorVersion, item.MinorVersion);
@@ -195,13 +238,13 @@ void IPCView::BuildRpcTable() {
 
 			TableNextRow();
 			TableSetColumnIndex(0);
-			Text("%ws", item.InterfaceId.c_str());
+			drawCell(item.InterfaceId);
 			TableSetColumnIndex(1);
 			Text("%ws", versionText.c_str());
 			TableSetColumnIndex(2);
-			Text("%ws", item.Binding.c_str());
+			drawCell(item.Binding);
 			TableSetColumnIndex(3);
-			Text("%ws", item.Annotation.c_str());
+			drawCell(item.Annotation);
 		}
 
 		EndTable();
@@ -231,3 +274,5 @@ void IPCView::BuildNamedPipesTable() {
 		EndTable();
 	}
 }
+
+void IPCView::ResetForTargetChange() { _refreshRequested=_refreshFailed=false; _started=false; _rpcEndpoints.clear(); _namedPipes.clear(); }

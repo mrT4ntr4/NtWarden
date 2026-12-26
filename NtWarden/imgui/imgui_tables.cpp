@@ -399,6 +399,8 @@ bool    ImGui::BeginTableEx(const char* name, ImGuiID id, int columns_count, ImG
 
         // Create scrolling region (without border and zero window padding)
         ImGuiWindowFlags child_flags = (flags & ImGuiTableFlags_ScrollX) ? ImGuiWindowFlags_HorizontalScrollbar : ImGuiWindowFlags_None;
+        if (flags & ImGuiTableFlags_SmoothWheelY)
+            child_flags |= ImGuiWindowFlags_SmoothWheelY;
         BeginChildEx(name, instance_id, outer_rect.GetSize(), false, child_flags);
         table->InnerWindow = g.CurrentWindow;
         table->WorkRect = table->InnerWindow->WorkRect;
@@ -640,7 +642,11 @@ void ImGui::TableBeginApplyRequests(ImGuiTable* table)
     if (table->InstanceCurrent == 0)
     {
         if (table->ResizedColumn != -1 && table->ResizedColumnNextWidth != FLT_MAX)
+        {
+            if (table->Flags & ImGuiTableFlags_AdaptiveWidths)
+                table->Columns[table->ResizedColumn].AdaptiveManualWidth = true;
             TableSetColumnWidth(table->ResizedColumn, table->ResizedColumnNextWidth);
+        }
         table->LastResizedColumn = table->ResizedColumn;
         table->ResizedColumnNextWidth = FLT_MAX;
         table->ResizedColumn = -1;
@@ -649,6 +655,8 @@ void ImGui::TableBeginApplyRequests(ImGuiTable* table)
         // FIXME-TABLE: Would be nice to redistribute available stretch space accordingly to other weights, instead of giving it all to siblings.
         if (table->AutoFitSingleColumn != -1)
         {
+            if (table->Flags & ImGuiTableFlags_AdaptiveWidths)
+                table->Columns[table->AutoFitSingleColumn].AdaptiveManualWidth = true;
             TableSetColumnWidth(table->AutoFitSingleColumn, table->Columns[table->AutoFitSingleColumn].WidthAuto);
             table->AutoFitSingleColumn = -1;
         }
@@ -841,6 +849,11 @@ void ImGui::TableUpdateLayout(ImGuiTable* table)
         // Combine width from regular rows + width from headers unless requested not to.
         if (!column->IsPreserveWidthAuto)
             column->WidthAuto = TableGetColumnWidthAuto(table, column);
+        if (table->Flags & ImGuiTableFlags_AdaptiveWidths)
+        {
+            column->AdaptiveContentWidth = ImMax(column->AdaptiveContentWidth, column->WidthAuto);
+            column->AdaptiveHeaderWidth = ImMax(column->AdaptiveHeaderWidth, column->ContentMaxXHeadersIdeal - column->WorkMinX);
+        }
 
         // Non-resizable columns keep their requested width (apply user value regardless of IsPreserveWidthAuto)
         const bool column_is_resizable = (column->Flags & ImGuiTableColumnFlags_NoResize) == 0;
@@ -908,6 +921,8 @@ void ImGui::TableUpdateLayout(ImGuiTable* table)
             // FIXME: This break IsPreserveWidthAuto from not flickering if the stored WidthAuto was smaller.
             if (column->AutoFitQueue > 0x01 && table->IsInitializing && !column->IsPreserveWidthAuto)
                 column->WidthRequest = ImMax(column->WidthRequest, table->MinColumnWidth * 4.0f); // FIXME-TABLE: Another constant/scale?
+            if ((table->Flags & ImGuiTableFlags_AdaptiveWidths) && column_is_resizable && !column->AdaptiveManualWidth)
+                column->WidthRequest = ImMax(table->MinColumnWidth, ImMax(column->AdaptiveHeaderWidth, column->InitStretchWeightOrWidth));
             sum_width_requests += column->WidthRequest;
         }
         else
@@ -940,6 +955,24 @@ void ImGui::TableUpdateLayout(ImGuiTable* table)
     const float width_spacings = (table->OuterPaddingX * 2.0f) + (table->CellSpacingX1 + table->CellSpacingX2) * (table->ColumnsEnabledCount - 1);
     const float width_removed = (table->HasScrollbarYPrev && !table->InnerWindow->ScrollbarY) ? g.Style.ScrollbarSize : 0.0f; // To synchronize decoration width of synched tables with mismatching scrollbar state (#5920)
     const float width_avail = ImMax(1.0f, (((table->Flags & ImGuiTableFlags_ScrollX) && table->InnerWidth == 0.0f) ? table->InnerClipRect.GetWidth() : work_rect.GetWidth()) - width_removed);
+    if (table->Flags & ImGuiTableFlags_AdaptiveWidths)
+    {
+        // Stretch columns still own their share of the remaining width. Tables
+        // using adaptive widths opt in with fixed columns and horizontal scroll.
+        const float spare = ImMax(0.0f, width_avail - width_spacings - sum_width_requests);
+        float total_extra = 0.0f;
+        for (const ImGuiTableColumn& column : table->Columns)
+            if (column.IsEnabled && !column.AdaptiveManualWidth && (column.Flags & ImGuiTableColumnFlags_WidthFixed) && !(column.Flags & ImGuiTableColumnFlags_NoResize))
+                total_extra += ImMax(0.0f, ImMin(column.AdaptiveContentWidth, width_avail * 0.55f) - column.WidthRequest);
+        const float fraction = total_extra > 0.0f ? ImMin(1.0f, spare / total_extra) : 0.0f;
+        for (ImGuiTableColumn& column : table->Columns)
+            if (column.IsEnabled && !column.AdaptiveManualWidth && (column.Flags & ImGuiTableColumnFlags_WidthFixed) && !(column.Flags & ImGuiTableColumnFlags_NoResize))
+            {
+                const float extra = ImMax(0.0f, ImMin(column.AdaptiveContentWidth, width_avail * 0.55f) - column.WidthRequest) * fraction;
+                column.WidthRequest += extra;
+                sum_width_requests += extra;
+            }
+    }
     const float width_avail_for_stretched_columns = width_avail - width_spacings - sum_width_requests;
     float width_remaining_for_stretched_columns = width_avail_for_stretched_columns;
     table->ColumnsGivenWidth = width_spacings + (table->CellPaddingX * 2.0f) * table->ColumnsEnabledCount;
@@ -2298,6 +2331,8 @@ void ImGui::TableSetColumnWidthAutoAll(ImGuiTable* table)
             continue;
         column->CannotSkipItemsQueue = (1 << 0);
         column->AutoFitQueue = (1 << 1);
+        if (table->Flags & ImGuiTableFlags_AdaptiveWidths)
+            column->AdaptiveManualWidth = false;
     }
 }
 
